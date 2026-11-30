@@ -4,21 +4,28 @@ import json
 
 
 class DemoModel:
-    def __init__(self):
+    def __init__(self, line3: str = "RAG использует найденные документы.\n"):
+        self.line3 = line3
         self.step = 0
 
     def complete(self, messages: list[dict], tools: list[dict]) -> dict:
         actions = [
-            ("search_notes", {"query": "RAG"}),
+            ("search_notes", {"terms": ["RAG"]}),
             ("read_note", {"path": "RAG.md", "start_line": 1}),
             (
-                "prepare_change",
+                "prepare_patch",
                 {
                     "path": "RAG.md",
-                    "operation": "append_section",
-                    "heading": "Практика",
-                    "content": "Учебный пример: фиксируйте версии источников.",
-                    "rationale": "Проверка механизма подтверждения в offline demo.",
+                    "edits": [
+                        {
+                            "start_line": 3,
+                            "end_line": 3,
+                            "expected_text": self.line3,
+                            "replacement": self.line3 + "\n## Практика\n\n"
+                            "Учебный пример: фиксируйте версии источников.\n",
+                        }
+                    ],
+                    "rationale": "Проверка правки строк и подтверждения в offline demo.",
                     "citations": [{"source_id": "note:RAG.md", "start_line": 1, "end_line": 3}],
                 },
             ),

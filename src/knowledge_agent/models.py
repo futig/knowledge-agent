@@ -16,7 +16,7 @@ class StrictModel(BaseModel):
 
 
 class SearchArgs(StrictModel):
-    query: str = Field(min_length=1, max_length=200)
+    terms: list[str] = Field(min_length=1, max_length=20)
 
 
 class ReadArgs(StrictModel):
@@ -44,3 +44,17 @@ class AnswerArgs(StrictModel):
     citations: list[Citation] = Field(max_length=20)
     insufficient_evidence: bool
     clarification: bool
+
+
+class LineEdit(StrictModel):
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=0)
+    expected_text: str = Field(max_length=24000)
+    replacement: str = Field(max_length=24000)
+
+
+class PatchArgs(StrictModel):
+    path: str = Field(min_length=1, max_length=240)
+    edits: list[LineEdit] = Field(min_length=1, max_length=20)
+    rationale: str = Field(min_length=1, max_length=1500)
+    citations: list[Citation] = Field(min_length=1, max_length=12)

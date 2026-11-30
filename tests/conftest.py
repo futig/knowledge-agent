@@ -75,6 +75,7 @@ def env(tmp_path):
     )
     model = ScriptedModel()
     service = Service(settings, model)
+    service.snapshot(42)
     yield service, model, vault
     service.close()
 
@@ -104,3 +105,33 @@ def finish(answer="Ответ по базе.", paths=("RAG.md",), insufficient=F
         "insufficient_evidence": insufficient,
         "clarification": clarification,
     }
+
+
+@pytest.fixture
+def native_proposal(env):
+    service, model, _ = env
+    return stage_patch(service, model)["proposals"][0]
+
+
+def stage_patch(service, model, *, text="Дополни заметку", material=None):
+    model.actions = [
+        ("read_note", {"path": "RAG.md", "start_line": 1}),
+        (
+            "prepare_patch",
+            {
+                "path": "RAG.md",
+                "edits": [
+                    {
+                        "start_line": 7,
+                        "end_line": 7,
+                        "expected_text": "BM25 — лексический поиск.\n",
+                        "replacement": "BM25 — лексический поиск. Используйте точные термины.\n",
+                    }
+                ],
+                "rationale": "Уточнение практики поиска.",
+                "citations": [{"source_id": "note:RAG.md", "start_line": 7, "end_line": 7}],
+            },
+        ),
+        finish(),
+    ]
+    return service.ask(42, text, material)

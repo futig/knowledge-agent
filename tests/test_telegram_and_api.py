@@ -67,7 +67,8 @@ def test_valid_utf8_upload_enters_real_graph(env):
     assert event.effective_message.reply_text.await_count >= 1
 
 
-def test_preview_binds_to_actual_telegram_message(env, proposal):
+def test_preview_binds_to_actual_telegram_message(env, native_proposal):
+    proposal = native_proposal
     service, _, _ = env
     message = SimpleNamespace(
         reply_document=AsyncMock(return_value=SimpleNamespace(chat_id=42, message_id=123))
@@ -79,7 +80,8 @@ def test_preview_binds_to_actual_telegram_message(env, proposal):
     assert keyboard.inline_keyboard[0][0].callback_data == "yes:" + item["id"]
 
 
-def test_failed_preview_never_enables_confirmation(env, proposal):
+def test_failed_preview_never_enables_confirmation(env, native_proposal):
+    proposal = native_proposal
     service, _, _ = env
     message = SimpleNamespace(reply_document=AsyncMock(side_effect=RuntimeError("network")))
     with pytest.raises(RuntimeError):
@@ -91,7 +93,7 @@ def test_application_can_build_without_network(env):
     service, _, _ = env
     app = build_application(service)
     assert app.concurrent_updates == 1  # one update at a time in current PTB
-    assert len(app.handlers[0]) == 10
+    assert len(app.handlers[0]) == 12
 
 
 def test_openai_adapter_passes_strict_function_schemas(env):
@@ -121,7 +123,7 @@ def test_openai_adapter_passes_strict_function_schemas(env):
                                     "type": "function",
                                     "function": {
                                         "name": "search_notes",
-                                        "arguments": json.dumps({"query": "RAG"}),
+                                        "arguments": json.dumps({"terms": ["RAG"]}),
                                     },
                                 }
                             ],
@@ -149,8 +151,9 @@ def test_model_failure_is_sanitized_and_request_saved(env):
     with pytest.raises(AgentError) as error:
         service.ask(42, "Question")
     assert "sk-this" not in str(error.value)
-    row = service.store.db.execute("SELECT * FROM requests").fetchone()
-    assert row["status"] == "failed"
+    snapshot = service.snapshot(42)
+    assert snapshot.next == ("model",)
+    assert snapshot.values["input"] == "Question"
     assert "sk-this" not in (service.settings.state_dir / "trace.jsonl").read_text()
 
 

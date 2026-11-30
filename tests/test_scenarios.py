@@ -14,7 +14,7 @@ from .conftest import finish
 def test_01_exact_search(env):
     service, model, _ = env
     model.actions = [
-        ("search_notes", {"query": "RAG"}),
+        ("search_notes", {"terms": ["RAG"]}),
         ("read_note", {"path": "RAG.md", "start_line": 1}),
         finish(),
     ]
@@ -27,8 +27,8 @@ def test_01_exact_search(env):
 def test_02_rephrased_query_repeats_search(env):
     service, model, _ = env
     model.actions = [
-        ("search_notes", {"query": "извлечение контекста"}),
-        ("search_notes", {"query": "retrieval augmented generation"}),
+        ("search_notes", {"terms": ["извлечение", "контекста"]}),
+        ("search_notes", {"terms": ["retrieval", "RAG"]}),
         ("read_note", {"path": "RAG.md", "start_line": 1}),
         finish(),
     ]
@@ -60,7 +60,7 @@ def test_04_clarification_with_durable_context(env):
 def test_05_no_information(env):
     service, model, _ = env
     model.actions = [
-        ("search_notes", {"query": "квантовая хромодинамика"}),
+        ("search_notes", {"terms": ["квантовая", "хромодинамика"]}),
         finish("В прочитанных материалах сведений не найдено.", (), insufficient=True),
     ]
     result = service.ask(42, "Объясни квантовую хромодинамику по моей базе")

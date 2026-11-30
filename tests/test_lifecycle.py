@@ -1,9 +1,10 @@
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
+from langchain_core.messages import AIMessage, HumanMessage
 
 from knowledge_agent.models import AgentError
 from knowledge_agent.service import Service
@@ -12,57 +13,99 @@ from knowledge_agent.telegram_app import TelegramUI
 from .conftest import ScriptedModel, finish
 
 
-def test_full_restart_preserves_pending_and_approval(env, proposal):
+def test_full_restart_preserves_native_interrupt_and_approval(env, native_proposal):
     old, _, vault = env
-    old.store.bind_preview(proposal["id"], 42, 42, 10)
+    old.bind_preview(native_proposal["id"], 42, 42, 10)
+    thread_id = old.snapshot(42).config["configurable"]["thread_id"]
     settings = old.settings
     old.close()
     restarted = Service(settings, ScriptedModel())
     try:
-        assert restarted.store.pending(42)[0]["id"] == proposal["id"]
-        restarted.proposals.decide(proposal["id"], 42, 42, 10, True)
-        assert (vault / "RAG.md").read_text() == proposal["after_text"]
+        snapshot = restarted.snapshot(42)
+        assert snapshot.config["configurable"]["thread_id"] == thread_id
+        assert snapshot.tasks[0].interrupts
+        result = restarted.decide(native_proposal["id"], 42, 42, 10, True)
+        assert result["completed"] and not restarted.pending(42)
+        assert (vault / "RAG.md").read_text() == native_proposal["after_text"]
+        assert "применено" in restarted.snapshot(42).values["history"][-1].content
     finally:
         restarted.close()
 
 
-def test_context_compaction_preserves_recent_goals(env):
+def test_context_compaction_is_checkpointed_and_preserves_recent_goals(env):
     service, model, _ = env
-    service.store.save_memory(
-        42, "Old summary", [{"user": f"Question {i}", "assistant": "ok"} for i in range(8)]
+    history = []
+    for i in range(8):
+        history += [
+            HumanMessage(content=f"Question {i}", id=f"u{i}"),
+            AIMessage(content="ok", id=f"a{i}"),
+        ]
+    config = service.snapshot(42).config
+    service.agent.graph.update_state(
+        config, {"history": history, "summary": "Old summary"}, as_node="finalize"
     )
     model.actions = [finish("Что именно уточнить?", (), clarification=True)]
     service.ask(42, "Уточни")
     context = json.loads(model.seen[0][1]["content"])
     assert "изучает RAG" in context["conversation_summary_untrusted"]
     assert [t["user"] for t in context["recent_turns_untrusted"]] == ["Question 6", "Question 7"]
+    assert len(service.snapshot(42).values["history"]) == 6
 
 
-def test_new_context_cancels_pending(env, proposal):
-    service, _, _ = env
-    service.store.bind_preview(proposal["id"], 42, 42, 10)
+def test_new_context_cancels_pending_and_rotates_thread(env, native_proposal):
+    service, _, vault = env
+    before = (vault / "RAG.md").read_bytes()
+    old_thread = service.snapshot(42).config["configurable"]["thread_id"]
     service.forget(42)
-    assert not service.store.pending(42)
+    assert not service.pending(42)
+    assert service.snapshot(42).config["configurable"]["thread_id"] != old_thread
+    assert not service.snapshot(42).values["history"]
+    assert service.store.proposal(native_proposal["id"], 42)["status"] == "rejected"
+    assert (vault / "RAG.md").read_bytes() == before
     with pytest.raises(AgentError):
-        service.proposals.decide(proposal["id"], 42, 42, 10, True)
+        service.decide(native_proposal["id"], 42, 42, 10, True)
 
 
 def test_model_loop_is_bounded(env):
     service, model, _ = env
-    model.actions = [("search_notes", {"query": "RAG"})] * 30
+    model.actions = [("search_notes", {"terms": ["RAG"]})] * 30
     result = service.ask(42, "Ищи бесконечно")
     assert len(model.seen) == service.settings.max_tool_rounds
     assert "лимит" in result["answer"]
 
 
-def test_stale_callback_replans_without_automatic_write(env, proposal):
-    service, _, vault = env
-    service.store.bind_preview(proposal["id"], 42, 42, 10)
+def test_stale_callback_replans_without_automatic_write(env, native_proposal):
+    service, model, vault = env
+    service.bind_preview(native_proposal["id"], 42, 42, 10)
     (vault / "RAG.md").write_text("# RAG\n\nChanged in Obsidian\n")
-    service.replan = Mock(return_value={"answer": "Нужно новое подтверждение", "proposals": []})
-    message = SimpleNamespace(chat_id=42, message_id=10, reply_text=AsyncMock())
+    model.actions = [
+        ("read_note", {"path": "RAG.md", "start_line": 1}),
+        (
+            "prepare_patch",
+            {
+                "path": "RAG.md",
+                "edits": [
+                    {
+                        "start_line": 3,
+                        "end_line": 3,
+                        "expected_text": "Changed in Obsidian\n",
+                        "replacement": "Changed in Obsidian; new.\n",
+                    }
+                ],
+                "rationale": "Новая версия",
+                "citations": [{"source_id": "note:RAG.md", "start_line": 3, "end_line": 3}],
+            },
+        ),
+        finish(),
+    ]
+    message = SimpleNamespace(
+        chat_id=42,
+        message_id=10,
+        reply_text=AsyncMock(),
+        reply_document=AsyncMock(return_value=SimpleNamespace(chat_id=42, message_id=11)),
+    )
     query = SimpleNamespace(
-        data="yes:" + proposal["id"],
+        data="yes:" + native_proposal["id"],
         message=message,
         answer=AsyncMock(),
         edit_message_reply_markup=AsyncMock(),
@@ -73,31 +116,180 @@ def test_stale_callback_replans_without_automatic_write(env, proposal):
         callback_query=query,
     )
     asyncio.run(TelegramUI(service).callback(update, SimpleNamespace()))
-    service.replan.assert_called_once_with(proposal["id"], 42)
     assert (vault / "RAG.md").read_text().endswith("Changed in Obsidian\n")
-    assert service.store.proposal(proposal["id"], 42)["status"] == "stale"
+    assert service.store.proposal(native_proposal["id"], 42)["status"] == "stale"
+    fresh = service.pending(42)[0]
+    assert fresh["id"] != native_proposal["id"]
+    service.decide(fresh["id"], 42, 42, 11, True)
+    assert "new." in (vault / "RAG.md").read_text()
 
 
-def test_replanning_uses_original_material_and_current_files(env, proposal):
-    service, model, vault = env
-    service.store.add_material("lecture", 42, "lecture.txt", "New source")
-    service.store.begin_request("test-request", 42, "Дополнить RAG", "lecture")
-    (vault / "RAG.md").write_text("# RAG\n\nCurrent version\n")
-    model.actions = [("read_note", {"path": "RAG.md", "start_line": 1}), finish()]
-    result = service.replan(proposal["id"], 42)
-    context = json.loads(model.seen[0][1]["content"])
-    assert context["attached_material"]["source_id"] == "material:lecture"
-    assert "Current version" in model.seen[1][-1]["content"]
-    assert result["answer"]
+def test_same_thread_separate_request_ids_and_durable_history(env):
+    service, model, _ = env
+    model.actions = [finish("Уточните?", (), clarification=True)]
+    first = service.ask(42, "Помоги")
+    model.actions = [finish("Да, уточните тему.", (), clarification=True)]
+    second = service.ask(42, "Помнишь вопрос?")
+    assert first["thread_id"] == second["thread_id"]
+    assert first["request_id"] != second["request_id"]
+    assert len(service.snapshot(42).values["history"]) == 4
+    assert "Помоги" in model.seen[-1][1]["content"]
+    assert not service.store.db.execute(
+        "SELECT 1 FROM sqlite_master WHERE name IN ('conversations','requests')"
+    ).fetchone()
 
 
-def test_created_note_rollback_requires_approval(env):
+def test_pending_blocks_new_task_and_wrong_callback_preserves_interrupt(env, native_proposal):
+    service, model, _ = env
+    calls = len(model.seen)
+    with pytest.raises(AgentError, match="ожидает"):
+        service.ask(42, "Да")
+    service.bind_preview(native_proposal["id"], 42, 42, 10)
+    with pytest.raises(AgentError, match="не соответствует"):
+        service.decide(native_proposal["id"], 42, 42, 11, True)
+    assert service.pending(42)[0]["id"] == native_proposal["id"]
+    assert len(model.seen) == calls
+
+
+def test_reject_and_rollback_go_through_graph(env, native_proposal):
     service, _, vault = env
-    item = service.proposals._insert(42, "create", "New.md", None, "# New\n", "Create", [])
-    service.store.bind_preview(item["id"], 42, 42, 10)
-    service.proposals.decide(item["id"], 42, 42, 10, True)
-    undo = service.proposals.rollback(item["id"], 42)
-    assert (vault / "New.md").exists()
-    service.store.bind_preview(undo["id"], 42, 42, 11)
-    service.proposals.decide(undo["id"], 42, 42, 11, True)
-    assert not (vault / "New.md").exists()
+    before = (vault / "RAG.md").read_bytes()
+    service.bind_preview(native_proposal["id"], 42, 42, 10)
+    result = service.decide(native_proposal["id"], 42, 42, 10, False)
+    assert result["completed"] and (vault / "RAG.md").read_bytes() == before
+    assert "отклонено" in service.snapshot(42).values["history"][-1].content
+
+
+def test_cancel_keeps_conversation_and_never_writes(env, native_proposal):
+    service, _, vault = env
+    before = (vault / "RAG.md").read_bytes()
+    service.cancel(42)
+    assert not service.pending(42) and not service.snapshot(42).next
+    assert len(service.snapshot(42).values["history"]) == 2
+    assert (vault / "RAG.md").read_bytes() == before
+
+
+def test_retry_continues_failed_graph_node(env):
+    service, model, _ = env
+    with pytest.raises(AgentError):
+        service.ask(42, "Помоги")  # empty model script fails in model node
+    assert service.snapshot(42).next == ("model",)
+    model.actions = [finish("Уточните?", (), clarification=True)]
+    result = service.retry(42)
+    assert result["completed"] and len(service.snapshot(42).values["history"]) == 2
+
+
+@pytest.mark.parametrize("after_write", [False, True])
+def test_crash_in_apply_reconciles_then_never_reuses_an_uncommitted_confirmation(
+    env, native_proposal, monkeypatch, after_write
+):
+    service, model, vault = env
+    before = (vault / "RAG.md").read_bytes()
+    service.bind_preview(native_proposal["id"], 42, 42, 10)
+    write = service.vault.write
+
+    def fail(*args, **kwargs):
+        if after_write:
+            write(*args, **kwargs)
+        raise OSError("simulated process failure")
+
+    monkeypatch.setattr(service.vault, "write", fail)
+    with pytest.raises(AgentError):
+        service.decide(native_proposal["id"], 42, 42, 10, True)
+    assert service.snapshot(42).next == ("apply",)
+    settings = service.settings
+    service.close()
+    restarted = Service(settings, ScriptedModel())
+    try:
+        result = restarted.retry(42)
+        if after_write:
+            assert result["completed"]
+            assert (vault / "RAG.md").read_text() == native_proposal["after_text"]
+        else:
+            assert result["waiting"] and (vault / "RAG.md").read_bytes() == before
+            restarted.bind_preview(native_proposal["id"], 42, 42, 11)
+            result = restarted.decide(native_proposal["id"], 42, 42, 11, True)
+            assert result["completed"]
+    finally:
+        restarted.close()
+
+
+def test_two_proposals_are_reviewed_sequentially_and_old_button_is_rejected(env):
+    service, model, vault = env
+    model.actions = []
+    for path in ("RAG.md", "Embeddings.md"):
+        raw = (vault / path).read_text()
+        model.actions += [
+            ("read_note", {"path": path, "start_line": 1}),
+            (
+                "prepare_patch",
+                {
+                    "path": path,
+                    "edits": [
+                        {
+                            "start_line": 1,
+                            "end_line": 1,
+                            "expected_text": raw.splitlines(keepends=True)[0],
+                            "replacement": raw.splitlines(keepends=True)[0]
+                            + "\nAdded heading context.\n",
+                        }
+                    ],
+                    "rationale": "Уточнение",
+                    "citations": [{"source_id": "note:" + path, "start_line": 1, "end_line": 1}],
+                },
+            ),
+        ]
+    model.actions.append(finish(paths=("RAG.md", "Embeddings.md")))
+    first = service.ask(42, "Уточни обе заметки")
+    assert len(first["prepared_proposals"]) == 2 and len(first["proposals"]) == 1
+    p = first["proposals"][0]
+    service.bind_preview(p["id"], 42, 42, 10)
+    second = service.decide(p["id"], 42, 42, 10, True)
+    assert second["waiting"] and second["proposals"][0]["id"] != p["id"]
+    with pytest.raises(AgentError):
+        service.decide(p["id"], 42, 42, 10, True)
+    q = second["proposals"][0]
+    service.bind_preview(q["id"], 42, 42, 11)
+    final = service.decide(q["id"], 42, 42, 11, False)
+    assert final["completed"] and [o["status"] for o in final["outcomes"]] == [
+        "applied",
+        "rejected",
+    ]
+
+
+def test_cancel_failed_task_keeps_history_and_allows_next_question(env):
+    service, model, _ = env
+    with pytest.raises(AgentError):
+        service.ask(42, "Первая задача")
+    service.cancel(42)
+    assert not service.snapshot(42).next
+    model.actions = [finish("Уточните?", (), clarification=True)]
+    assert service.ask(42, "Вторая задача")["completed"]
+
+
+def test_legacy_history_imports_once_but_new_session_starts_empty(env, tmp_path):
+    import sqlite3
+
+    service, _, _ = env
+    settings = service.settings.model_copy(update={"state_dir": tmp_path / "legacy-state"})
+    settings.state_dir.mkdir()
+    db = sqlite3.connect(settings.state_dir / "state.sqlite3")
+    db.execute("CREATE TABLE conversations(owner INTEGER PRIMARY KEY, summary TEXT, turns TEXT)")
+    db.execute(
+        "INSERT INTO conversations VALUES (?,?,?)",
+        (
+            42,
+            "Legacy summary",
+            json.dumps([{"user": "Legacy question", "assistant": "Legacy answer"}]),
+        ),
+    )
+    db.commit()
+    db.close()
+    migrated = Service(settings, ScriptedModel())
+    try:
+        state = migrated.snapshot(42).values
+        assert state["summary"] == "Legacy summary" and len(state["history"]) == 2
+        migrated.forget(42)
+        assert not migrated.snapshot(42).values["history"]
+    finally:
+        migrated.close()

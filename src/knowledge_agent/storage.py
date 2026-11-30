@@ -1,6 +1,9 @@
+"""Domain data and owner→thread routing. Dialogue state belongs to LangGraph."""
+
 import json
 import sqlite3
 import time
+import uuid
 from pathlib import Path
 
 from .models import AgentError
@@ -26,19 +29,44 @@ class Store:
           id TEXT PRIMARY KEY, owner INTEGER NOT NULL, name TEXT NOT NULL,
           body TEXT NOT NULL, created REAL NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS conversations (
-          owner INTEGER PRIMARY KEY, summary TEXT NOT NULL DEFAULT '',
-          turns TEXT NOT NULL DEFAULT '[]'
+        CREATE TABLE IF NOT EXISTS sessions (
+          owner INTEGER PRIMARY KEY, thread_id TEXT NOT NULL UNIQUE
         );
-        CREATE TABLE IF NOT EXISTS requests (
-          id TEXT PRIMARY KEY, owner INTEGER NOT NULL, input TEXT NOT NULL,
-          material_id TEXT, status TEXT NOT NULL, output TEXT, created REAL NOT NULL
-        );
-        PRAGMA user_version=1;
+        PRAGMA user_version=2;
         """)
 
     def close(self):
         self.db.close()
+
+    def session(self, owner: int) -> str:
+        row = self.db.execute("SELECT thread_id FROM sessions WHERE owner=?", (owner,)).fetchone()
+        if row:
+            return row[0]
+        # Pre-HITL proposals have no suspended graph to resume: require a fresh proposal.
+        with self.db:
+            self.db.execute(
+                "UPDATE proposals SET status='rejected' WHERE owner=? "
+                "AND status IN ('draft','pending')",
+                (owner,),
+            )
+            thread_id = f"telegram:{owner}:{uuid.uuid4().hex}"
+            self.db.execute("INSERT INTO sessions VALUES (?,?)", (owner, thread_id))
+        return thread_id
+
+    def new_session(self, owner: int) -> str:
+        thread_id = f"telegram:{owner}:{uuid.uuid4().hex}"
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (owner, thread_id))
+        return thread_id
+
+    def legacy_memory(self, owner: int) -> tuple[str, list]:
+        exists = self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversations'"
+        ).fetchone()
+        if not exists:
+            return "", []
+        row = self.db.execute("SELECT * FROM conversations WHERE owner=?", (owner,)).fetchone()
+        return (row["summary"], json.loads(row["turns"])) if row else ("", [])
 
     def proposal(self, proposal_id: str, owner: int) -> dict:
         row = self.db.execute(
@@ -70,12 +98,13 @@ class Store:
             )
 
     def pending(self, owner: int) -> list[dict]:
+        """Domain inventory for cancellation/migration; UI uses the graph's active interrupt."""
         return [
             dict(r)
             for r in self.db.execute(
                 "SELECT * FROM proposals WHERE owner=? AND status IN ('draft','pending') "
-                "AND expires>? ORDER BY created LIMIT 20",
-                (owner, time.time()),
+                "ORDER BY created",
+                (owner,),
             )
         ]
 
@@ -93,27 +122,3 @@ class Store:
         if row is None:
             raise AgentError("Материал не найден.")
         return dict(row)
-
-    def memory(self, owner: int) -> tuple[str, list]:
-        row = self.db.execute("SELECT * FROM conversations WHERE owner=?", (owner,)).fetchone()
-        return (row["summary"], json.loads(row["turns"])) if row else ("", [])
-
-    def save_memory(self, owner: int, summary: str, turns: list):
-        with self.db:
-            self.db.execute(
-                "INSERT OR REPLACE INTO conversations VALUES (?,?,?)",
-                (owner, summary, json.dumps(turns, ensure_ascii=False)),
-            )
-
-    def begin_request(self, rid: str, owner: int, text: str, material_id: str | None):
-        with self.db:
-            self.db.execute(
-                "INSERT INTO requests VALUES (?,?,?,?,?,?,?)",
-                (rid, owner, text, material_id, "running", None, time.time()),
-            )
-
-    def finish_request(self, rid: str, status: str, output: str):
-        with self.db:
-            self.db.execute(
-                "UPDATE requests SET status=?,output=? WHERE id=?", (status, output, rid)
-            )

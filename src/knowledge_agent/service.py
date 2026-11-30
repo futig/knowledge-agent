@@ -1,3 +1,5 @@
+"""Application boundary: routing/auth bindings; execution and memory live in LangGraph."""
+
 import json
 import os
 import sqlite3
@@ -6,6 +8,7 @@ import time
 import uuid
 
 from filelock import FileLock, Timeout
+from langchain_core.messages import AIMessage, HumanMessage
 
 from .agent import Agent
 from .config import Settings
@@ -29,42 +32,155 @@ class Service:
         except Timeout as exc:
             raise AgentError("Уже запущен процесс с этим STATE_DIR.") from exc
         self.lock = threading.RLock()
-        self.store = Store(settings.state_dir / "state.sqlite3")
-        self.checkpoints = sqlite3.connect(
-            settings.state_dir / "checkpoints.sqlite3", check_same_thread=False
-        )
-        self.vault = Vault(settings.vault_path, settings.max_note_bytes)
-        self.telemetry = Telemetry.from_settings(settings)
-        self.trace = Trace(
-            settings.state_dir / "trace.jsonl",
-            settings.trace_content,
-            self.telemetry,
-            enabled=settings.trace_enabled,
-        )
-        self.model = model or APIModel(settings, self.telemetry)
-        self.proposals = Proposals(self.store, self.vault, self.trace, settings.proposal_ttl_hours)
-        self.proposals.recover()
-        self.agent = Agent(
-            self.model,
-            self.vault,
-            self.store,
-            self.proposals,
-            self.trace,
-            self.checkpoints,
-            settings.max_tool_rounds,
-        )
+        try:
+            self.store = Store(settings.state_dir / "state.sqlite3")
+            self.checkpoints = sqlite3.connect(
+                settings.state_dir / "checkpoints.sqlite3", check_same_thread=False
+            )
+            self.vault = Vault(settings.vault_path, settings.max_note_bytes)
+            self.telemetry = Telemetry.from_settings(settings)
+            self.trace = Trace(
+                settings.state_dir / "trace.jsonl",
+                settings.trace_content,
+                self.telemetry,
+                enabled=settings.trace_enabled,
+            )
+            self.model = model or APIModel(settings, self.telemetry)
+            self.proposals = Proposals(
+                self.store, self.vault, self.trace, settings.proposal_ttl_hours
+            )
+            self.proposals.recover()
+            self.agent = Agent(
+                self.model,
+                self.vault,
+                self.store,
+                self.proposals,
+                self.trace,
+                self.checkpoints,
+                settings.max_tool_rounds,
+            )
+        except BaseException:
+            self.close()
+            raise
 
     def close(self):
         if getattr(self, "_closed", False):
             return
         self._closed = True
-        self.vault.close()
-        self.store.close()
-        self.checkpoints.close()
-        if hasattr(self.model, "close"):
-            self.model.close()
-        self.telemetry.close()
-        self.process_lock.release()
+        try:
+            for name in ("model", "telemetry", "vault", "store", "checkpoints"):
+                value = getattr(self, name, None)
+                if value is not None and hasattr(value, "close"):
+                    value.close()
+        finally:
+            self.process_lock.release()
+
+    def _thread(self, owner: int) -> str:
+        thread_id = self.store.session(owner)
+        if not self.agent.graph.get_state(self.agent.config(thread_id)).values:
+            summary, turns = self.store.legacy_memory(owner)
+            history = []
+            for i, turn in enumerate(turns):
+                history += [
+                    HumanMessage(
+                        content=turn.get("user", ""),
+                        id=f"legacy:{i}:user",
+                        additional_kwargs={"material": turn.get("material")},
+                    ),
+                    AIMessage(content=turn.get("assistant", ""), id=f"legacy:{i}:assistant"),
+                ]
+            self.agent.graph.update_state(
+                self.agent.config(thread_id),
+                {"owner": owner, "history": history, "summary": summary, "completed": True},
+                as_node="finalize",
+            )
+        return thread_id
+
+    def snapshot(self, owner: int):
+        with self.lock:
+            return self.agent.graph.get_state(self.agent.config(self._thread(owner)))
+
+    def ensure_idle(self, owner: int):
+        snapshot = self.snapshot(owner)
+        if snapshot.next:
+            if any(task.interrupts for task in snapshot.tasks):
+                raise AgentError(
+                    "Задача ожидает подтверждения. Выберите кнопку, /pending или /cancel."
+                )
+            raise AgentError("Задача не завершена. Используйте /retry или /cancel.")
+
+    def pending(self, owner: int) -> list[dict]:
+        with self.lock:
+            snapshot = self.snapshot(owner)
+            if not any(task.interrupts for task in snapshot.tasks):
+                return []
+            state = snapshot.values
+            return [self.store.proposal(state["proposals"][state["review_index"]], owner)]
+
+    def bind_preview(self, pid: str, owner: int, chat: int, message: int):
+        with self.lock:
+            current = self.pending(owner)
+            if not current or current[0]["id"] != pid:
+                raise AgentError("Предложение не является текущим шагом подтверждения.")
+            self.store.bind_preview(pid, owner, chat, message)
+
+    def _execute(self, owner: int, rid: str, operation, *, resume=False):
+        started = time.perf_counter()
+        if hasattr(self.model, "reset_usage"):
+            self.model.reset_usage()
+        with self.telemetry.observe(
+            "agent.resume" if resume else "agent.request",
+            kind="agent",
+            trace_id=rid,
+            metadata={"request_id": rid},
+        ) as span:
+            try:
+                operation()
+            except Exception as exc:
+                self.trace.event(rid, "request_error", error_type=type(exc).__name__)
+                raise AgentError(
+                    f"Запрос {rid[:8]} остановлен. Используйте /retry или /cancel; "
+                    "для показанного предложения — /pending."
+                ) from exc
+            snapshot = self.snapshot(owner)
+            state = snapshot.values
+            tools = [m for m in state.get("messages", []) if m.get("role") == "tool"]
+            metrics = {
+                "latency_ms": (time.perf_counter() - started) * 1000,
+                "tool_calls": len(tools),
+                "tool_errors": sum("error" in json.loads(m["content"]) for m in tools),
+                "token_usage": getattr(self.model, "usage", None),
+            }
+            result = {
+                "request_id": rid,
+                "thread_id": snapshot.config["configurable"]["thread_id"],
+                "answer": state.get("answer", ""),
+                "proposals": self.pending(owner),
+                "prepared_proposals": [
+                    self.store.proposal(pid, owner) for pid in state.get("proposals", [])
+                ],
+                "outcomes": state.get("outcomes", []),
+                "waiting": bool(self.pending(owner)),
+                "completed": state.get("completed", False),
+                "metrics": metrics,
+                "retrieved_paths": state.get("retrieved_paths", []),
+                "read_paths": sorted(
+                    {
+                        e["source_id"][5:]
+                        for e in state.get("evidence", [])
+                        if e["source_id"].startswith("note:")
+                    }
+                ),
+            }
+            span.update(output=result["answer"], metadata=metrics)
+            self.trace.event(
+                rid,
+                "request_resume_end" if resume else "request_end",
+                output=result["answer"],
+                metrics=metrics,
+                waiting=result["waiting"],
+            )
+            return result
 
     def ask(
         self,
@@ -75,31 +191,7 @@ class Service:
         material_id: str | None = None,
     ) -> dict:
         with self.lock:
-            rid = uuid.uuid4().hex
-            with self.telemetry.observe(
-                "agent.request",
-                kind="agent",
-                trace_id=rid,
-                input=text,
-                metadata={"request_id": rid},
-            ) as span:
-                result = self._ask(owner, text, material_body, material_name, material_id, rid)
-                span.update(output=result["answer"], metadata=result["metrics"])
-                return result
-
-    def _ask(
-        self,
-        owner: int,
-        text: str,
-        material_body: str | None = None,
-        material_name: str = "text",
-        material_id: str | None = None,
-        request_id: str | None = None,
-    ) -> dict:
-        with self.lock:
-            started = time.perf_counter()
-            if hasattr(self.model, "reset_usage"):
-                self.model.reset_usage()
+            self.ensure_idle(owner)
             if not text.strip() or len(text.encode()) > self.settings.max_input_bytes:
                 raise AgentError("Пустой запрос или превышен лимит текста.")
             if material_body is not None:
@@ -107,7 +199,7 @@ class Service:
                     not material_body.strip()
                     or len(material_body.encode()) > self.settings.max_input_bytes
                 ):
-                    raise AgentError("Пустой материал или превышен лимит 48 КиБ (по умолчанию).")
+                    raise AgentError("Пустой материал или превышен лимит размера.")
                 material_id = uuid.uuid4().hex
                 self.store.add_material(material_id, owner, material_name, material_body)
             material = self.store.material(material_id, owner) if material_id else None
@@ -120,83 +212,101 @@ class Service:
                 if material
                 else None
             )
-            rid = request_id or uuid.uuid4().hex
-            summary, turns = self.store.memory(owner)
-            # Summaries are local conversational hints, never evidence or approval.
-            if len(turns) > 6 or sum(len(str(t)) for t in turns) > 16000:
-                try:
-                    summary = self.model.summarize(summary, turns[:-2])
-                except Exception:
-                    self.trace.event(rid, "summary_error")
-                    summary = "Предыдущая история сокращена. Для неясного запроса нужно уточнение."
-                turns = turns[-2:]
-                self.store.save_memory(owner, summary, turns)
-            self.store.begin_request(rid, owner, text, material_id)
-            self.trace.event(rid, "request_start", input=text, material_id=material_id)
-            try:
-                state = self.agent.run(owner, rid, text, summary, turns, metadata)
-            except Exception as exc:
-                self.store.finish_request(rid, "failed", type(exc).__name__)
-                self.trace.event(rid, "request_error", error_type=type(exc).__name__)
-                raise AgentError(
-                    f"Запрос {rid[:8]} не завершён. Проверьте настройки API; "
-                    "сохранённые предложения доступны в /pending."
-                ) from exc
-            turns += [
-                {"user": text[:4000], "assistant": state["answer"][:4000], "material": metadata}
-            ]
-            self.store.save_memory(owner, summary, turns)
-            self.store.finish_request(rid, "done", state["answer"])
-            tools = [m for m in state["messages"] if m.get("role") == "tool"]
-            metrics = {
-                "latency_ms": (time.perf_counter() - started) * 1000,
-                "tool_calls": len(tools),
-                "tool_errors": sum("error" in json.loads(m["content"]) for m in tools),
-                "token_usage": getattr(self.model, "usage", None),
-            }
-            self.trace.event(rid, "request_end", output=state["answer"], metrics=metrics)
-            return {
-                "request_id": rid,
-                "answer": state["answer"],
-                "proposals": [self.store.proposal(pid, owner) for pid in state["proposals"]],
-                "metrics": metrics,
-                "retrieved_paths": state["retrieved_paths"],
-                "read_paths": sorted(
-                    {
-                        e["source_id"][5:]
-                        for e in state["evidence"]
-                        if e["source_id"].startswith("note:")
-                    }
-                ),
-            }
-
-    def replan(self, pid: str, owner: int) -> dict:
-        with self.lock:
-            item = self.store.proposal(pid, owner)
-            if item["kind"] == "rollback":
-                raise AgentError(
-                    "Файл изменился после подготовки отката. "
-                    "Автоматическое повторное планирование отката запрещено."
-                )
-            row = self.store.db.execute(
-                "SELECT * FROM requests WHERE id=? AND owner=?", (item["request_id"], owner)
-            ).fetchone()
-            if row is None:
-                raise AgentError("Отправьте исходный запрос заново.")
-            return self.ask(
-                owner,
-                row["input"] + "\nФайл или источник изменился до подтверждения. "
-                "Прочитай актуальные версии и подготовь новое предложение. "
-                "Предыдущее подтверждение недействительно.",
-                material_id=row["material_id"],
+            rid, thread_id = uuid.uuid4().hex, self._thread(owner)
+            self.trace.event(
+                rid, "request_start", input=text, material_id=material_id, thread_id=thread_id
             )
+            return self._execute(
+                owner, rid, lambda: self.agent.run(owner, rid, text, thread_id, metadata)
+            )
+
+    def decide(self, pid: str, owner: int, chat: int, message: int, approve: bool) -> dict:
+        with self.lock:
+            items = self.pending(owner)
+            if not items or items[0]["id"] != pid:
+                raise AgentError("Предложение уже обработано или не является текущим.")
+            item = items[0]
+            if type(approve) is not bool or item["status"] != "pending":
+                raise AgentError("Сначала откройте текущий diff через /pending.")
+            if item["chat_id"] != chat or item["message_id"] != message:
+                raise AgentError("Подтверждение не соответствует показанному предложению.")
+            rid = self.snapshot(owner).values["request_id"]
+            decision = {
+                "proposal_id": pid,
+                "approved": approve,
+                "chat_id": chat,
+                "message_id": message,
+            }
+            return self._execute(
+                owner, rid, lambda: self.agent.resume(self._thread(owner), decision), resume=True
+            )
+
+    def retry(self, owner: int) -> dict:
+        with self.lock:
+            snapshot = self.snapshot(owner)
+            if not snapshot.next:
+                raise AgentError("Незавершённой задачи нет.")
+            if self.pending(owner):
+                raise AgentError("Задача ожидает решения. Используйте /pending или /cancel.")
+            self.proposals.recover()
+            return self._execute(
+                owner,
+                snapshot.values["request_id"],
+                lambda: self.agent.resume(self._thread(owner)),
+                resume=True,
+            )
+
+    def rollback(self, pid: str, owner: int) -> dict:
+        with self.lock:
+            self.ensure_idle(owner)
+            rid = uuid.uuid4().hex
+            item = self.proposals.rollback(pid, owner, request_id=rid)
+            return self._execute(
+                owner,
+                rid,
+                lambda: self.agent.run(
+                    owner, rid, f"Откат правки {pid}", self._thread(owner), proposal_id=item["id"]
+                ),
+            )
+
+    def cancel(self, owner: int):
+        with self.lock:
+            snapshot = self.snapshot(owner)
+            if self.pending(owner):
+                pid = self.pending(owner)[0]["id"]
+                self._execute(
+                    owner,
+                    snapshot.values["request_id"],
+                    lambda: self.agent.resume(
+                        self._thread(owner), {"proposal_id": pid, "approved": False, "cancel": True}
+                    ),
+                    resume=True,
+                )
+            elif snapshot.next:
+                for item in self.store.pending(owner):
+                    self.store.status(item["id"], "rejected")
+                self.agent.graph.update_state(
+                    self.agent.config(self._thread(owner)),
+                    {
+                        "completed": True,
+                        "proposals": [],
+                        "answer": "Задача отменена.",
+                        "history": [
+                            AIMessage(
+                                content="Задача отменена пользователем.",
+                                id=snapshot.values["request_id"] + ":assistant",
+                            )
+                        ],
+                    },
+                    as_node="finalize",
+                )
 
     def forget(self, owner: int):
         with self.lock:
-            self.store.save_memory(owner, "", [])
-            with self.store.db:
-                self.store.db.execute(
-                    "UPDATE proposals SET status='rejected' WHERE owner=? "
-                    "AND status IN ('draft','pending')",
-                    (owner,),
-                )
+            self.cancel(owner)
+            thread_id = self.store.new_session(owner)
+            self.agent.graph.update_state(
+                self.agent.config(thread_id),
+                {"owner": owner, "history": [], "summary": "", "completed": True},
+                as_node="finalize",
+            )

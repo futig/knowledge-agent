@@ -1,5 +1,3 @@
-"""Opt-in Langfuse v5 tracing. Export errors never replay business operations."""
-
 import hashlib
 import json
 import logging
@@ -52,7 +50,7 @@ class Telemetry:
             base_url=settings.langfuse_base_url,
             timeout=5,
             environment="local-study",
-            release="0.2.0",
+            release="0.3.0",
         )
         return cls(client, capture_content=settings.langfuse_capture_content)
 

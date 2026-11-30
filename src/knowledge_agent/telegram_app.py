@@ -14,7 +14,7 @@ from telegram.ext import (
     filters,
 )
 
-from .models import AgentError, Conflict
+from .models import AgentError
 from .proposals import preview
 from .service import Service
 
@@ -25,7 +25,9 @@ HELP = """Я ищу и сопоставляю заметки в вашей Markd
 /ingest <текст> — сравнить вставленный конспект с базой.
 /pending — показать ожидающие предложения и полный diff.
 /rollback <ID> — подготовить откат применённой правки.
-/new — очистить контекст и отменить ожидающие предложения.
+/cancel — отменить текущую задачу.
+/retry — продолжить задачу после ошибки.
+/new — начать новый диалог и отменить текущую задачу.
 /status — проверить состояние.
 
 Запись происходит только после кнопки «Применить этот diff».
@@ -84,7 +86,7 @@ class TelegramUI:
             reply_markup=keyboard,
         )
         with self.service.lock:
-            self.service.store.bind_preview(item["id"], self.owner, shown.chat_id, shown.message_id)
+            self.service.bind_preview(item["id"], self.owner, shown.chat_id, shown.message_id)
 
     async def show_result(self, message, result: dict):
         await send_text(message, result["answer"])
@@ -101,15 +103,23 @@ class TelegramUI:
                 await send_text(message, HELP)
             elif name == "/status":
                 with self.service.lock:
-                    count = len(self.service.store.pending(self.owner))
+                    count = len(self.service.pending(self.owner))
                 await message.reply_text(f"Работаю. Ожидающих предложений: {count}.")
             elif name == "/pending":
                 with self.service.lock:
-                    items = self.service.store.pending(self.owner)
+                    items = self.service.pending(self.owner)
                 if not items:
                     await message.reply_text("Ожидающих предложений нет.")
                 for item in items:
                     await self.show_proposal(message, item)
+            elif name == "/cancel":
+                await asyncio.to_thread(self.service.cancel, self.owner)
+                await message.reply_text(
+                    "Текущая задача отменена. Уже применённые правки сохранены."
+                )
+            elif name == "/retry":
+                result = await asyncio.to_thread(self.service.retry, self.owner)
+                await self.show_result(message, result)
             elif name == "/new":
                 self.service.forget(self.owner)
                 await message.reply_text(
@@ -120,8 +130,9 @@ class TelegramUI:
                 if len(context.args) != 1:
                     raise AgentError("Используйте /rollback <ID применённой правки>.")
                 with self.service.lock:
-                    item = self.service.proposals.rollback(context.args[0], self.owner)
-                await self.show_proposal(message, item)
+                    self.service.ensure_idle(self.owner)
+                result = await asyncio.to_thread(self.service.rollback, context.args[0], self.owner)
+                await self.show_result(message, result)
             elif name == "/source":
                 if len(context.args) != 1:
                     raise AgentError("Используйте /source <ID материала>.")
@@ -148,6 +159,7 @@ class TelegramUI:
             return
         message = update.effective_message
         try:
+            self.service.ensure_idle(self.owner)
             body, name = None, "text"
             if message.document:
                 document = message.document
@@ -187,33 +199,22 @@ class TelegramUI:
         if not query.message or not hasattr(query.message, "reply_text"):
             return
         try:
-            with self.service.lock:
-                item = self.service.proposals.decide(
-                    pid,
-                    self.owner,
-                    query.message.chat_id,
-                    query.message.message_id,
-                    approve=action == "yes",
-                )
+            result = await asyncio.to_thread(
+                self.service.decide,
+                pid,
+                self.owner,
+                query.message.chat_id,
+                query.message.message_id,
+                action == "yes",
+            )
             await query.edit_message_reply_markup(reply_markup=None)
-            if item["status"] == "rejected":
-                await query.message.reply_text("Предложение отклонено. Файл не изменён.")
-            else:
-                uri = "obsidian://open?" + urlencode(
-                    {"vault": self.service.settings.vault_path.name, "file": item["path"]}
-                )
-                await query.message.reply_text(
-                    f"Правка применена: {item['path']}\n"
-                    f"Откат: /rollback {pid}\nОткрыть в Obsidian: {uri}"
-                )
-        except Conflict as exc:
-            await query.edit_message_reply_markup(reply_markup=None)
-            await query.message.reply_text(str(exc) + " Пересматриваю предложение.")
-            try:
-                result = await asyncio.to_thread(self.service.replan, pid, self.owner)
-                await self.show_result(query.message, result)
-            except AgentError as error:
-                await query.message.reply_text(str(error))
+            await self.show_result(query.message, result)
+            for outcome in result["outcomes"]:
+                if outcome["id"] == pid and outcome["status"] == "applied":
+                    uri = "obsidian://open?" + urlencode(
+                        {"vault": self.service.settings.vault_path.name, "file": outcome["path"]}
+                    )
+                    await query.message.reply_text(f"Откат: /rollback {pid}\nObsidian: {uri}")
         except AgentError as exc:
             await query.message.reply_text(str(exc))
 
@@ -240,7 +241,18 @@ def build_application(service: Service) -> Application:
         .concurrent_updates(False)
         .build()
     )
-    for name in ("start", "help", "status", "pending", "new", "rollback", "source", "ingest"):
+    for name in (
+        "start",
+        "help",
+        "status",
+        "pending",
+        "new",
+        "cancel",
+        "retry",
+        "rollback",
+        "source",
+        "ingest",
+    ):
         app.add_handler(CommandHandler(name, ui.command))
     app.add_handler(CallbackQueryHandler(ui.callback, pattern=r"^(yes|no):[a-f0-9]{32}$"))
     app.add_handler(

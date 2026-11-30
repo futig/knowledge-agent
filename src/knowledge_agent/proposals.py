@@ -4,7 +4,7 @@ import re
 import time
 import uuid
 
-from .models import AgentError, Conflict, ProposalArgs
+from .models import AgentError, Conflict, LineEdit, PatchArgs, ProposalArgs
 from .storage import Store
 from .trace import Trace
 from .vault import Vault, digest, validate_path
@@ -48,23 +48,89 @@ def append_section(before: str, heading: str, content: str) -> str:
     return before + separator(before) + f"## {heading.strip()}" + (newline * 2 + content + newline)
 
 
+def replace_lines(before: str, edits: list[LineEdit]) -> str:
+    """All ranges refer to the SAME source. 1-based inclusive, end=start-1 inserts.
+
+    expected_text is exact text including its original newline bytes, as read_note.raw_text.
+    """
+    lines = before.splitlines(keepends=True)
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line))
+    changes = []
+    for edit in edits:
+        start, end = edit.start_line, edit.end_line
+        if not (1 <= start <= len(lines) + 1 and start - 1 <= end <= len(lines)):
+            raise AgentError("Диапазон строк вне файла. Вставка: end_line=start_line-1.")
+        left, right = offsets[start - 1], offsets[end]
+        if before[left:right] != edit.expected_text:
+            raise Conflict("Исходный текст диапазона не совпал. Перечитайте заметку.")
+        if "\x00" in edit.replacement:
+            raise AgentError("Нулевые байты в Markdown запрещены.")
+        replacement = edit.replacement
+        if replacement and right < len(before) and not replacement.endswith(("\n", "\r")):
+            raise AgentError(
+                "Перед следующей строкой replacement должен завершаться переводом строки."
+            )
+        if (
+            replacement
+            and left == right == len(before)
+            and before
+            and not before.endswith(("\n", "\r"))
+            and not replacement.startswith(("\n", "\r"))
+        ):
+            raise AgentError(
+                "Вставка после последней строки без перевода строки требует явного разделителя."
+            )
+        changes.append((left, right, replacement))
+    changes.sort()
+    for previous, current in zip(changes, changes[1:], strict=False):
+        if current[0] < previous[1] or current[0] == previous[0]:
+            raise AgentError("Диапазоны пересекаются или задают неоднозначную вставку.")
+    after = before
+    for left, right, replacement in reversed(changes):
+        after = after[:left] + replacement + after[right:]
+    if after == before:
+        raise AgentError("Правки не меняют содержимое заметки.")
+    return after
+
+
 def preview(item: dict) -> str:
     diff = "".join(
-        difflib.unified_diff(
+        line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+        for line in difflib.unified_diff(
             (item["before_text"] or "").splitlines(keepends=True),
             (item["after_text"] or "").splitlines(keepends=True),
             fromfile="a/" + item["path"],
             tofile="b/" + item["path"],
         )
     )
-    return f"Предложение: {item['id']}\n{item['rationale']}\n\n{diff}"
+    refs = "\n".join(
+        f"- {c['source_id']}:L{c['start_line']}-L{c['end_line']}"
+        for c in json.loads(item["citations"])
+    )
+    return f"Предложение: {item['id']}\n{item['rationale']}\nИсточники:\n{refs}\n\n{diff}"
 
 
 class Proposals:
     def __init__(self, store: Store, vault: Vault, trace: Trace, ttl_hours: int = 24):
         self.store, self.vault, self.trace, self.ttl_hours = store, vault, trace, ttl_hours
 
-    def create(self, args: ProposalArgs, owner: int, rid: str, evidence: list[dict]) -> dict:
+    def create(
+        self,
+        args: ProposalArgs,
+        owner: int,
+        rid: str,
+        evidence: list[dict],
+        proposal_id: str | None = None,
+    ) -> dict:
+        if proposal_id:
+            try:
+                existing = self.store.proposal(proposal_id, owner)
+            except AgentError:
+                pass
+            else:
+                return existing
         validate_path(args.path)
         raw = self.vault.read(args.path)
         before = raw.decode("utf-8") if raw is not None else None
@@ -107,14 +173,69 @@ class Proposals:
             after = append_section(before, args.heading, args.content + addition)
         if len(after.encode()) > self.vault.max_bytes:
             raise AgentError("Результат превышает лимит размера заметки.")
-        item = self._insert(owner, rid, args.path, before, after, args.rationale, refs)
+        item = self._insert(
+            owner, rid, args.path, before, after, args.rationale, refs, proposal_id=proposal_id
+        )
         self.trace.event(rid, "proposal_created", proposal_id=item["id"], path=args.path)
         return item
 
-    def _insert(self, owner, rid, path, before, after, rationale, refs, **extra):
+    def patch(
+        self,
+        args: PatchArgs,
+        owner: int,
+        rid: str,
+        evidence: list[dict],
+        proposal_id: str | None = None,
+    ) -> dict:
+        if proposal_id:
+            try:
+                return self.store.proposal(proposal_id, owner)
+            except AgentError:
+                pass
+        raw = self.vault.read(args.path)
+        if raw is None:
+            raise AgentError("Для создания заметки используйте prepare_change с operation=create.")
+        if not any(
+            e["source_id"] == "note:" + args.path and e["sha256"] == digest(raw) for e in evidence
+        ):
+            raise Conflict("Сначала прочитайте текущую версию заметки через read_note.")
+        refs = []
+        for citation in args.citations:
+            ref = next(
+                (
+                    e
+                    for e in evidence
+                    if e["source_id"] == citation.source_id
+                    and e["start_line"] <= citation.start_line <= citation.end_line <= e["end_line"]
+                ),
+                None,
+            )
+            if ref is None:
+                raise AgentError("Источник или диапазон строк не был прочитан в этом запросе.")
+            refs.append({**citation.model_dump(), "sha256": ref["sha256"]})
+        # Also require every replaced range to have actually been read, not just another page.
+        for edit in args.edits:
+            if edit.end_line >= edit.start_line and not any(
+                e["source_id"] == "note:" + args.path
+                and e["sha256"] == digest(raw)
+                and e["start_line"] <= edit.start_line <= edit.end_line <= e["end_line"]
+                for e in evidence
+            ):
+                raise AgentError("Заменяемый диапазон не был прочитан через read_note.")
+        before = raw.decode("utf-8")
+        after = replace_lines(before, args.edits)
+        if len(after.encode()) > self.vault.max_bytes:
+            raise AgentError("Результат превышает лимит размера заметки.")
+        item = self._insert(
+            owner, rid, args.path, before, after, args.rationale, refs, proposal_id=proposal_id
+        )
+        self.trace.event(rid, "proposal_created", proposal_id=item["id"], path=args.path)
+        return item
+
+    def _insert(self, owner, rid, path, before, after, rationale, refs, proposal_id=None, **extra):
         now = time.time()
         item = {
-            "id": uuid.uuid4().hex,
+            "id": proposal_id or uuid.uuid4().hex,
             "owner": owner,
             "request_id": rid,
             "path": path,
@@ -169,7 +290,7 @@ class Proposals:
         self.trace.event(item["request_id"], "applied", proposal_id=pid, path=item["path"])
         return self.store.proposal(pid, owner)
 
-    def rollback(self, pid: str, owner: int) -> dict:
+    def rollback(self, pid: str, owner: int, request_id: str | None = None) -> dict:
         item = self.store.proposal(pid, owner)
         if item["status"] != "applied" or item["kind"] != "edit":
             raise AgentError("Откат доступен только для применённой правки.")
@@ -178,7 +299,7 @@ class Proposals:
             raise Conflict("После правки файл изменился. Автоматический откат запрещён.")
         return self._insert(
             owner,
-            item["request_id"],
+            request_id or item["request_id"],
             item["path"],
             raw.decode(),
             item["before_text"],

@@ -30,11 +30,11 @@ def offline_demo():
             print(preview(item))
             original = (vault / "RAG.md").read_bytes()
             assert b"offline" not in original and "Практика" not in original.decode()
-            service.store.bind_preview(item["id"], 1, 1, 1)
-            service.proposals.decide(item["id"], 1, 1, 1, True)
-            undo = service.proposals.rollback(item["id"], 1)
-            service.store.bind_preview(undo["id"], 1, 1, 2)
-            service.proposals.decide(undo["id"], 1, 1, 2, True)
+            service.bind_preview(item["id"], 1, 1, 1)
+            service.decide(item["id"], 1, 1, 1, True)
+            undo = service.rollback(item["id"], 1)["proposals"][0]
+            service.bind_preview(undo["id"], 1, 1, 2)
+            service.decide(undo["id"], 1, 1, 2, True)
             assert (vault / "RAG.md").read_bytes() == original
             print("OK: поиск → предложение → подтверждение → применение → подтверждённый откат.")
             print("Demo использует временную папку; ваша база не изменялась.")

@@ -3,8 +3,8 @@ import os
 import time
 
 import pytest
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 
-from knowledge_agent.agent import JSONSerializer
 from knowledge_agent.models import AgentError, Conflict
 from knowledge_agent.proposals import append_section
 from knowledge_agent.storage import Store
@@ -57,7 +57,18 @@ def test_binary_and_large_note_rejected(env):
     for path in ("binary.md", "large.md"):
         with pytest.raises(AgentError):
             service.vault.read(path)
-    assert service.vault.search("RAG")["skipped"] == 2
+    assert service.vault.search(["RAG"])["skipped"] == 2
+
+
+def test_search_normalizes_terms_and_rejects_empty(env):
+    service, _, _ = env
+    result = service.vault.search([" RAG ", "rag", ""])
+    assert result["terms"] == ["rag"]
+    assert result["results"][0]["path"] == "RAG.md"
+    with pytest.raises(AgentError, match="непустой термин"):
+        service.vault.search(["", "   "])
+    with pytest.raises(AgentError, match="длиннее"):
+        service.vault.search(["x" * 201])
 
 
 def test_expired_approval_rejected(env, proposal):
@@ -146,13 +157,15 @@ def test_persistence_and_json_only_checkpoints(env, proposal):
     other = Store(service.settings.state_dir / "state.sqlite3")
     try:
         assert other.proposal(proposal["id"], 42)["status"] == "pending"
-        assert other.memory(42)[1][0]["user"] == "Помоги"
+        assert service.snapshot(42).values["history"][0].content == "Помоги"
     finally:
         other.close()
-    snapshot = service.agent.graph.get_state({"configurable": {"thread_id": result["request_id"]}})
+    snapshot = service.agent.graph.get_state({"configurable": {"thread_id": result["thread_id"]}})
     assert snapshot.values["done"]
-    with pytest.raises(ValueError):
-        JSONSerializer().loads_typed(("pickle", b"unsafe"))
+    with pytest.raises((ValueError, NotImplementedError)):
+        JsonPlusSerializer(pickle_fallback=False, allowed_msgpack_modules=None).loads_typed(
+            ("pickle", b"unsafe")
+        )
 
 
 def test_trace_hides_bodies_by_default(env):

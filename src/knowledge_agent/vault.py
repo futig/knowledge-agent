@@ -1,8 +1,5 @@
-"""Descriptor-relative filesystem operations. Linux/macOS; no symlinks or hardlinks."""
-
 import hashlib
 import os
-import re
 import stat
 import uuid
 from contextlib import contextmanager, suppress
@@ -137,10 +134,22 @@ class Vault:
                     raise AgentError("База превышает лимит 5000 заметок.")
                 yield (Path(base) / name).relative_to(self.root).as_posix()
 
-    def search(self, query: str) -> dict:
-        terms = set(re.findall(r"[\w]+", query.casefold()))
-        if terms & {"rag", "retrieval", "retrieval_augmented_generation"}:
-            terms |= {"rag", "retrieval", "поиск", "генерац"}
+    def search(self, terms: list[str]) -> dict:
+        normalized = []
+        seen = set()
+        for term in terms:
+            value = term.strip().casefold()
+            if not value:
+                continue
+            if len(value) > 200:
+                raise AgentError("Поисковый термин длиннее 200 символов.")
+            if value not in seen:
+                seen.add(value)
+                normalized.append(value)
+        if not normalized:
+            raise AgentError("Поиску нужен хотя бы один непустой термин.")
+        if len(normalized) > 20:
+            raise AgentError("Слишком много поисковых терминов.")
         results, skipped = [], 0
         for path in self.paths():
             try:
@@ -151,11 +160,11 @@ class Vault:
             except AgentError:
                 skipped += 1
                 continue
-            title_score = sum(5 for t in terms if t in path.casefold())
+            title_score = sum(5 for t in normalized if t in path.casefold())
             hits = [
                 (i, line)
                 for i, line in enumerate(lines, 1)
-                if any(t in line.casefold() for t in terms)
+                if any(t in line.casefold() for t in normalized)
             ]
             score = title_score + len(hits)
             if score:
@@ -169,8 +178,10 @@ class Vault:
                 )
         results.sort(key=lambda item: (-item["score"], item["path"]))
         return {
+            "terms": normalized,
             "results": results[:8],
             "matched": len(results),
             "skipped": skipped,
-            "notice": "Лексический поиск; отсутствие совпадений не доказывает отсутствие факта.",
+            "notice": "Лексический поиск по переданным терминам; "
+            "отсутствие совпадений не доказывает отсутствие факта.",
         }
