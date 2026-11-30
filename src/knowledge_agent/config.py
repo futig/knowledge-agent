@@ -8,15 +8,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    vault_path: Path = Path("demo/vault")
+    vault_path: Path = Path("vault")
     state_dir: Path = Path("state")
     telegram_bot_token: SecretStr = SecretStr("")
     allowed_user_id: int = Field(default=0, ge=0)
     llm_api_key: SecretStr = SecretStr("")
     llm_model: str = "gpt-4.1-mini"
     llm_base_url: str = "https://api.openai.com/v1"
-    trace_enabled: bool = True
-    trace_content: bool = False
     langfuse_enabled: bool = False
     langfuse_public_key: SecretStr = SecretStr("")
     langfuse_secret_key: SecretStr = SecretStr("")

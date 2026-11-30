@@ -23,7 +23,7 @@ flowchart TD
 ## Память и идентификаторы
 
 - `thread_id` стабилен в пределах диалога и переживает перезапуск. Он меняется при `/new`.
-- `request_id` уникален для задачи; её подтверждения и перепланирование сохраняют тот же ID в JSONL и Langfuse.
+- `request_id` уникален для задачи; её подтверждения и перепланирование сохраняют тот же ID в Langfuse.
 - `history` — сообщения `HumanMessage` / `AIMessage` с reducer `add_messages`. Хранятся через `SqliteSaver`.
 - `summary` — резюме прошлых реплик. Узел `prepare` сокращает длинную историю, оставляя последние две пары сообщений.
 - `messages` — рабочий transcript текущего исследования: system, запрос, tool calls и результаты. Он сбрасывается для нового запроса/перепланирования вместе с evidence и счётчиками.
@@ -40,6 +40,12 @@ flowchart TD
 | `proposals` | Конкретные before/after, SHA-256, источники, Telegram binding, срок и журнал откатов |
 
 Новые базы не создают таблицы `conversations` и `requests`. История, резюме и исходный запрос находятся в checkpoints. В старой базе прежние таблицы остаются нетронутыми для совместимости; история импортируется в первый новый thread. Последующие запросы туда не записываются.
+
+## Наблюдаемость
+
+При включённом Langfuse `Service` создаёт `LangChain` callback handler и передаёт его в конфиг графа. Корневой span графа вкладывается в ручной span `agent.request` через `parent_span_id`, поэтому узлы `prepare`, `model`, `tools`, `review`, `apply`, `finalize` и вызовы `@tool` находятся в одном дереве с ручными span-обёртками `Telemetry` и имеют тот же `request_id`.
+
+`LANGFUSE_CAPTURE_CONTENT=false` применяется ко всем спанам: клиентский mask рекурсивно заменяет содержимое `input`, `output` и `metadata` на `bytes`/`sha256`, сохраняя структурные ключи вроде `thread_id`, `name`, `role` и `langgraph_node`. `request_id` остаётся ключом связи задачи с Langfuse.
 
 ## Human in the loop
 

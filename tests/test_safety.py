@@ -5,7 +5,7 @@ import time
 import pytest
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 
-from knowledge_agent.models import AgentError, Conflict
+from knowledge_agent.models import AgentError, Conflict, ProposalArgs
 from knowledge_agent.proposals import append_section
 from knowledge_agent.storage import Store
 from knowledge_agent.vault import digest
@@ -133,6 +133,19 @@ def test_sources_are_rechecked_before_apply(env, proposal):
         service.proposals.decide(proposal["id"], 42, 42, 10, True)
 
 
+def test_direct_decide_failure_is_not_left_applying(env, proposal, monkeypatch):
+    service, _, _ = env
+    service.store.bind_preview(proposal["id"], 42, 42, 10)
+
+    def fail(*args, **kwargs):
+        raise AgentError("write rejected")
+
+    monkeypatch.setattr(service.vault, "write", fail)
+    with pytest.raises(AgentError):
+        service.proposals.decide(proposal["id"], 42, 42, 10, True)
+    assert service.store.proposal(proposal["id"], 42)["status"] == "failed"
+
+
 @pytest.mark.parametrize("wrote,expected", [(False, "draft"), (True, "applied")])
 def test_crash_reconciliation_never_replays_write(env, proposal, wrote, expected):
     service, _, vault = env
@@ -168,45 +181,6 @@ def test_persistence_and_json_only_checkpoints(env, proposal):
         )
 
 
-def test_trace_hides_bodies_by_default(env):
-    service, model, _ = env
-    from .conftest import finish
-
-    model.actions = [finish("Уточните?", (), clarification=True)]
-    service.ask(42, "secret phrase from personal notes")
-    text = (service.settings.state_dir / "trace.jsonl").read_text()
-    assert "secret phrase" not in text
-    records = [json.loads(line) for line in text.splitlines()]
-    assert {"request_start", "tool_call", "tool_result", "request_end"} <= {
-        r["event"] for r in records
-    }
-    assert len({r["request_id"] for r in records}) == 1
-
-
-def test_jsonl_trace_can_be_disabled(tmp_path):
-    from knowledge_agent.config import Settings
-    from knowledge_agent.service import Service
-
-    from .conftest import ScriptedModel, finish
-
-    vault = tmp_path / "vault"
-    vault.mkdir()
-    (vault / "RAG.md").write_text("# RAG\n\nRAG.\n", encoding="utf-8")
-    settings = Settings(
-        _env_file=None,
-        vault_path=vault,
-        state_dir=tmp_path / "state",
-        trace_enabled=False,
-        langfuse_enabled=False,
-    )
-    service = Service(settings, ScriptedModel([finish("Уточните?", (), clarification=True)]))
-    try:
-        service.ask(42, "RAG?")
-    finally:
-        service.close()
-    assert not (settings.state_dir / "trace.jsonl").exists()
-
-
 def test_fenced_headings_and_crlf_are_preserved():
     original = "# Test\r\n\r\n## Topic\r\n\r\n```md\r\n## Fake\r\n```\r\n\r\n## Next\r\nKeep\r\n"
     after = append_section(original, "Topic", "New text")
@@ -214,6 +188,25 @@ def test_fenced_headings_and_crlf_are_preserved():
     assert after.index("New text") < after.index("## Next")
     assert after.endswith("## Next\r\nKeep\r\n")
     assert "\n" not in after.replace("\r\n", "")
+
+
+def test_nul_bytes_rejected_in_append_and_new_note(env):
+    service, _, vault = env
+    with pytest.raises(AgentError, match="Нулевые"):
+        append_section("# A\n", "Topic", "bad\x00content")
+    raw = (vault / "RAG.md").read_bytes()
+    args = ProposalArgs(
+        path="Nul.md",
+        operation="create",
+        heading="",
+        content="bad\x00content",
+        rationale="Нулевой байт",
+        citations=[{"source_id": "note:RAG.md", "start_line": 1, "end_line": 3}],
+    )
+    evidence = [{"source_id": "note:RAG.md", "start_line": 1, "end_line": 3, "sha256": digest(raw)}]
+    with pytest.raises(AgentError, match="Нулевые"):
+        service.proposals.create(args, 42, "nul", evidence)
+    assert not (vault / "Nul.md").exists()
 
 
 def test_atomic_create_does_not_overwrite(env):

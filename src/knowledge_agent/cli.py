@@ -1,58 +1,20 @@
 import argparse
 import logging
 import os
-import tempfile
-from pathlib import Path
 
 from .config import Settings
-from .demo import DemoModel
 from .models import AgentError
-from .proposals import preview
 from .service import Service
-
-
-def offline_demo():
-    with tempfile.TemporaryDirectory(prefix="knowledge-agent-demo-") as directory:
-        root = Path(directory)
-        vault = root / "vault"
-        vault.mkdir()
-        (vault / "RAG.md").write_text(
-            "# RAG\n\nRAG использует найденные документы.\n", encoding="utf-8"
-        )
-        config = Settings(
-            _env_file=None, vault_path=vault, state_dir=root / "state", langfuse_enabled=False
-        )
-        service = Service(config, DemoModel())
-        try:
-            result = service.ask(1, "Предложи дополнение по RAG")
-            item = result["proposals"][0]
-            print(result["answer"])
-            print(preview(item))
-            original = (vault / "RAG.md").read_bytes()
-            assert b"offline" not in original and "Практика" not in original.decode()
-            service.bind_preview(item["id"], 1, 1, 1)
-            service.decide(item["id"], 1, 1, 1, True)
-            undo = service.rollback(item["id"], 1)["proposals"][0]
-            service.bind_preview(undo["id"], 1, 1, 2)
-            service.decide(undo["id"], 1, 1, 2, True)
-            assert (vault / "RAG.md").read_bytes() == original
-            print("OK: поиск → предложение → подтверждение → применение → подтверждённый откат.")
-            print("Demo использует временную папку; ваша база не изменялась.")
-        finally:
-            service.close()
 
 
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="Telegram assistant for a local Markdown vault")
-    parser.add_argument("command", choices=["run", "check", "demo"])
+    parser.add_argument("command", choices=["run", "check"])
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.ERROR)
     try:
-        if args.command == "demo":
-            offline_demo()
-            return
         settings = Settings()
         settings.require_credentials(telegram=True)
         if args.command == "check":

@@ -89,6 +89,35 @@ def test_failed_preview_never_enables_confirmation(env, native_proposal):
     assert service.store.proposal(proposal["id"], 42)["status"] == "draft"
 
 
+def test_rollback_callback_does_not_suggest_another_rollback(env, native_proposal):
+    service, _, _ = env
+    service.bind_preview(native_proposal["id"], 42, 42, 10)
+    service.decide(native_proposal["id"], 42, 42, 10, True)
+    undo = service.rollback(native_proposal["id"], 42)["proposals"][0]
+    service.bind_preview(undo["id"], 42, 42, 11)
+    message = SimpleNamespace(
+        chat_id=42,
+        message_id=11,
+        reply_text=AsyncMock(),
+        reply_document=AsyncMock(),
+    )
+    query = SimpleNamespace(
+        data="yes:" + undo["id"],
+        message=message,
+        answer=AsyncMock(),
+        edit_message_reply_markup=AsyncMock(),
+    )
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=42),
+        effective_chat=SimpleNamespace(type="private"),
+        callback_query=query,
+    )
+    asyncio.run(TelegramUI(service).callback(update, SimpleNamespace()))
+    texts = [call.args[0] for call in message.reply_text.await_args_list]
+    assert not any(text.startswith("Откат:") for text in texts)
+    assert service.store.proposal(undo["id"], 42)["status"] == "applied"
+
+
 def test_application_can_build_without_network(env):
     service, _, _ = env
     app = build_application(service)
@@ -154,7 +183,6 @@ def test_model_failure_is_sanitized_and_request_saved(env):
     snapshot = service.snapshot(42)
     assert snapshot.next == ("model",)
     assert snapshot.values["input"] == "Question"
-    assert "sk-this" not in (service.settings.state_dir / "trace.jsonl").read_text()
 
 
 def test_unread_citation_is_rejected_then_clarification_succeeds(env):

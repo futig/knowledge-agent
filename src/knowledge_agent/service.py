@@ -17,7 +17,6 @@ from .models import AgentError
 from .proposals import Proposals
 from .storage import Store
 from .telemetry import Telemetry
-from .trace import Trace
 from .vault import Vault
 
 
@@ -39,15 +38,9 @@ class Service:
             )
             self.vault = Vault(settings.vault_path, settings.max_note_bytes)
             self.telemetry = Telemetry.from_settings(settings)
-            self.trace = Trace(
-                settings.state_dir / "trace.jsonl",
-                settings.trace_content,
-                self.telemetry,
-                enabled=settings.trace_enabled,
-            )
             self.model = model or APIModel(settings, self.telemetry)
             self.proposals = Proposals(
-                self.store, self.vault, self.trace, settings.proposal_ttl_hours
+                self.store, self.vault, self.telemetry, settings.proposal_ttl_hours
             )
             self.proposals.recover()
             self.agent = Agent(
@@ -55,7 +48,7 @@ class Service:
                 self.vault,
                 self.store,
                 self.proposals,
-                self.trace,
+                self.telemetry,
                 self.checkpoints,
                 settings.max_tool_rounds,
             )
@@ -134,10 +127,11 @@ class Service:
             trace_id=rid,
             metadata={"request_id": rid},
         ) as span:
+            callbacks = self.telemetry.callbacks(trace_id=rid, parent_span_id=span.span_id)
             try:
-                operation()
+                operation(callbacks)
             except Exception as exc:
-                self.trace.event(rid, "request_error", error_type=type(exc).__name__)
+                self.telemetry.event(rid, "request_error", error_type=type(exc).__name__)
                 raise AgentError(
                     f"Запрос {rid[:8]} остановлен. Используйте /retry или /cancel; "
                     "для показанного предложения — /pending."
@@ -173,13 +167,6 @@ class Service:
                 ),
             }
             span.update(output=result["answer"], metadata=metrics)
-            self.trace.event(
-                rid,
-                "request_resume_end" if resume else "request_end",
-                output=result["answer"],
-                metrics=metrics,
-                waiting=result["waiting"],
-            )
             return result
 
     def ask(
@@ -213,11 +200,12 @@ class Service:
                 else None
             )
             rid, thread_id = uuid.uuid4().hex, self._thread(owner)
-            self.trace.event(
-                rid, "request_start", input=text, material_id=material_id, thread_id=thread_id
-            )
             return self._execute(
-                owner, rid, lambda: self.agent.run(owner, rid, text, thread_id, metadata)
+                owner,
+                rid,
+                lambda callbacks: self.agent.run(
+                    owner, rid, text, thread_id, metadata, callbacks=callbacks
+                ),
             )
 
     def decide(self, pid: str, owner: int, chat: int, message: int, approve: bool) -> dict:
@@ -238,7 +226,10 @@ class Service:
                 "message_id": message,
             }
             return self._execute(
-                owner, rid, lambda: self.agent.resume(self._thread(owner), decision), resume=True
+                owner,
+                rid,
+                lambda callbacks: self.agent.resume(self._thread(owner), decision, callbacks),
+                resume=True,
             )
 
     def retry(self, owner: int) -> dict:
@@ -249,10 +240,11 @@ class Service:
             if self.pending(owner):
                 raise AgentError("Задача ожидает решения. Используйте /pending или /cancel.")
             self.proposals.recover()
+            rid = snapshot.values["request_id"]
             return self._execute(
                 owner,
-                snapshot.values["request_id"],
-                lambda: self.agent.resume(self._thread(owner)),
+                rid,
+                lambda callbacks: self.agent.resume(self._thread(owner), callbacks=callbacks),
                 resume=True,
             )
 
@@ -264,21 +256,32 @@ class Service:
             return self._execute(
                 owner,
                 rid,
-                lambda: self.agent.run(
-                    owner, rid, f"Откат правки {pid}", self._thread(owner), proposal_id=item["id"]
+                lambda callbacks: self.agent.run(
+                    owner,
+                    rid,
+                    f"Откат правки {pid}",
+                    self._thread(owner),
+                    proposal_id=item["id"],
+                    callbacks=callbacks,
                 ),
             )
 
     def cancel(self, owner: int):
         with self.lock:
+            # A failed apply can leave a durable "applying" row. Reconcile it
+            # against the file before clearing the graph state.
+            self.proposals.recover()
             snapshot = self.snapshot(owner)
             if self.pending(owner):
                 pid = self.pending(owner)[0]["id"]
+                rid = snapshot.values["request_id"]
                 self._execute(
                     owner,
-                    snapshot.values["request_id"],
-                    lambda: self.agent.resume(
-                        self._thread(owner), {"proposal_id": pid, "approved": False, "cancel": True}
+                    rid,
+                    lambda callbacks: self.agent.resume(
+                        self._thread(owner),
+                        {"proposal_id": pid, "approved": False, "cancel": True},
+                        callbacks,
                     ),
                     resume=True,
                 )

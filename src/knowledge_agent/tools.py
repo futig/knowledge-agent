@@ -1,22 +1,21 @@
 """Decorated model-facing tools. Closures bind trusted services/state, not LLM arguments."""
 
 import uuid
+from typing import Annotated, Literal
 
 from langchain_core.tools import tool
 from langchain_core.utils.function_calling import convert_to_openai_tool
+from pydantic import BaseModel, ConfigDict, Field
 
-from .models import (
-    AgentError,
-    AnswerArgs,
-    Citation,
-    Conflict,
-    LineEdit,
-    PatchArgs,
-    ProposalArgs,
-    ReadArgs,
-    SearchArgs,
-)
+from .models import AgentError, Citation, Conflict, LineEdit, PatchArgs, ProposalArgs
 from .vault import digest
+
+
+def _strict(input_schema) -> None:
+    """Keep runtime validation as strict as the OpenAI schema generated below."""
+    if isinstance(input_schema, type) and issubclass(input_schema, BaseModel):
+        input_schema.model_config = ConfigDict(extra="forbid")
+        input_schema.model_rebuild(force=True)
 
 
 def build_tools(agent=None, state=None, call_id: str = ""):
@@ -26,18 +25,32 @@ def build_tools(agent=None, state=None, call_id: str = ""):
     over its own state copy. Owner and approval cannot be supplied by the model.
     """
 
-    @tool(args_schema=SearchArgs)
-    def search_notes(terms: list[str]) -> dict:
-        """Лексический поиск по terms: словам, синонимам и английским вариантам, до 20."""
+    @tool(parse_docstring=True)
+    def search_notes(
+        terms: Annotated[list[str], Field(min_length=1, max_length=20)],
+    ) -> dict:
+        """Лексический поиск по заметкам.
+
+        Args:
+            terms: Слова, синонимы и английские варианты; до 20 терминов.
+        """
         result = agent.vault.search(terms)
         state["retrieved_paths"] = sorted(
             set(state["retrieved_paths"]) | {r["path"] for r in result["results"]}
         )
         return result
 
-    @tool(args_schema=ReadArgs)
-    def read_note(path: str, start_line: int) -> dict:
-        """Прочитать страницу .md с start_line (с 1); raw_text сохраняет точные переводы строк."""
+    @tool(parse_docstring=True)
+    def read_note(
+        path: Annotated[str, Field(min_length=1, max_length=240)],
+        start_line: Annotated[int, Field(ge=1)],
+    ) -> dict:
+        """Прочитать страницу заметки.
+
+        Args:
+            path: Относительный путь .md внутри vault.
+            start_line: Первая строка страницы, нумерация с 1.
+        """
         raw = agent.vault.read(path)
         if raw is None:
             raise AgentError("Заметка не найдена.")
@@ -45,9 +58,17 @@ def build_tools(agent=None, state=None, call_id: str = ""):
         state["evidence"].append(evidence)
         return result
 
-    @tool(args_schema=ReadArgs)
-    def read_material(path: str, start_line: int) -> dict:
-        """Прочитать исходный материал: path=material:ID; start_line с 1."""
+    @tool(parse_docstring=True)
+    def read_material(
+        path: Annotated[str, Field(min_length=1, max_length=240)],
+        start_line: Annotated[int, Field(ge=1)],
+    ) -> dict:
+        """Прочитать страницу исходного материала.
+
+        Args:
+            path: Идентификатор вида material:ID.
+            start_line: Первая строка страницы, нумерация с 1.
+        """
         if not path.startswith("material:"):
             raise AgentError("Используйте material:ID.")
         material = agent.store.material(path[9:], state["owner"])
@@ -81,16 +102,25 @@ def build_tools(agent=None, state=None, call_id: str = ""):
             "notice": "Файл не изменён. Пользователь должен подтвердить точный diff.",
         }
 
-    @tool(args_schema=ProposalArgs)
+    @tool(parse_docstring=True)
     def prepare_change(
-        path: str,
-        operation: str,
-        heading: str,
-        content: str,
-        rationale: str,
-        citations: list[Citation],
+        path: Annotated[str, Field(min_length=1, max_length=240)],
+        operation: Literal["create", "append_section"],
+        heading: Annotated[str, Field(max_length=160)],
+        content: Annotated[str, Field(min_length=1, max_length=12000)],
+        rationale: Annotated[str, Field(min_length=1, max_length=1500)],
+        citations: Annotated[list[Citation], Field(min_length=1, max_length=12)],
     ) -> dict:
-        """Предложить новую заметку (create) или дополнение раздела (append_section)."""
+        """Предложить новую заметку или дополнение раздела без записи файла.
+
+        Args:
+            path: Относительный путь .md.
+            operation: create — новая заметка; append_section — дополнение раздела.
+            heading: Заголовок раздела для append_section.
+            content: Новый Markdown-текст.
+            rationale: Краткое обоснование для пользователя.
+            citations: Прочитанные источники, подтверждающие изменение.
+        """
         args = ProposalArgs(
             path=path,
             operation=operation,
@@ -101,21 +131,41 @@ def build_tools(agent=None, state=None, call_id: str = ""):
         )
         return stage(args, agent.proposals.create)
 
-    @tool(args_schema=PatchArgs)
+    @tool(parse_docstring=True)
     def prepare_patch(
-        path: str, edits: list[LineEdit], rationale: str, citations: list[Citation]
+        path: Annotated[str, Field(min_length=1, max_length=240)],
+        edits: Annotated[list[LineEdit], Field(min_length=1, max_length=20)],
+        rationale: Annotated[str, Field(min_length=1, max_length=1500)],
+        citations: Annotated[list[Citation], Field(min_length=1, max_length=12)],
     ) -> dict:
-        """Предложить замену/вставку/удаление строк с точным expected_text, без записи файла."""
+        """Предложить точные правки строк без записи файла.
+
+        Args:
+            path: Относительный путь .md.
+            edits: Непересекающиеся диапазоны одной исходной версии файла.
+            rationale: Краткое обоснование для пользователя.
+            citations: Прочитанные источники, подтверждающие изменение.
+        """
         return stage(
             PatchArgs(path=path, edits=edits, rationale=rationale, citations=citations),
             agent.proposals.patch,
         )
 
-    @tool(args_schema=AnswerArgs)
+    @tool(parse_docstring=True)
     def finish_answer(
-        answer: str, citations: list[Citation], insufficient_evidence: bool, clarification: bool
+        answer: Annotated[str, Field(min_length=1, max_length=16000)],
+        citations: Annotated[list[Citation], Field(max_length=20)],
+        insufficient_evidence: bool,
+        clarification: bool,
     ) -> dict:
-        """Завершить исследование с проверенными источниками или признанием нехватки сведений."""
+        """Завершить исследование с проверенными источниками или признанием нехватки сведений.
+
+        Args:
+            answer: Ответ пользователю.
+            citations: Только реально прочитанные диапазоны источников.
+            insufficient_evidence: В базе недостаточно сведений для ответа.
+            clarification: Нужен уточняющий вопрос пользователю.
+        """
         for citation in citations:
             if not any(
                 e["source_id"] == citation.source_id
@@ -140,17 +190,17 @@ def build_tools(agent=None, state=None, call_id: str = ""):
         state["done"] = True
         return {"status": "finished"}
 
-    return {
-        t.name: t
-        for t in (
-            search_notes,
-            read_note,
-            read_material,
-            prepare_change,
-            prepare_patch,
-            finish_answer,
-        )
-    }
+    tools = (
+        search_notes,
+        read_note,
+        read_material,
+        prepare_change,
+        prepare_patch,
+        finish_answer,
+    )
+    for item in tools:
+        _strict(item.args_schema)
+    return {item.name: item for item in tools}
 
 
 # The schemas and executable tools come from the same decorated functions.

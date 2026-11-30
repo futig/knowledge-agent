@@ -10,6 +10,7 @@ htmlcov/
 build/
 dist/
 state/
+vault/
 *.sqlite*
 *.lock
 !requirements.lock

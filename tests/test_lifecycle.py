@@ -214,6 +214,34 @@ def test_crash_in_apply_reconciles_then_never_reuses_an_uncommitted_confirmation
         restarted.close()
 
 
+@pytest.mark.parametrize("after_write, expected", [(False, "rejected"), (True, "applied")])
+def test_cancel_reconciles_failed_apply(env, native_proposal, monkeypatch, after_write, expected):
+    service, _, vault = env
+    before = (vault / "RAG.md").read_bytes()
+    service.bind_preview(native_proposal["id"], 42, 42, 10)
+    write = service.vault.write
+
+    def fail(*args, **kwargs):
+        if after_write:
+            write(*args, **kwargs)
+        raise OSError("simulated process failure")
+
+    monkeypatch.setattr(service.vault, "write", fail)
+    with pytest.raises(AgentError):
+        service.decide(native_proposal["id"], 42, 42, 10, True)
+    service.cancel(42)
+
+    item = service.store.proposal(native_proposal["id"], 42)
+    assert item["status"] == expected
+    assert item["status"] != "applying"
+    assert service.snapshot(42).next == ()
+    assert not service.pending(42)
+    if after_write:
+        assert (vault / "RAG.md").read_text() == native_proposal["after_text"]
+    else:
+        assert (vault / "RAG.md").read_bytes() == before
+
+
 def test_two_proposals_are_reviewed_sequentially_and_old_button_is_rejected(env):
     service, model, vault = env
     model.actions = []

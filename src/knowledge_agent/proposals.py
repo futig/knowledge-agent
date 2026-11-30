@@ -6,11 +6,17 @@ import uuid
 
 from .models import AgentError, Conflict, LineEdit, PatchArgs, ProposalArgs
 from .storage import Store
-from .trace import Trace
+from .telemetry import Telemetry
 from .vault import Vault, digest, validate_path
 
 
+def _reject_nul(*values: str) -> None:
+    if any("\x00" in value for value in values):
+        raise AgentError("Нулевые байты в Markdown запрещены.")
+
+
 def append_section(before: str, heading: str, content: str) -> str:
+    _reject_nul(heading, content)
     if not heading.strip() or any(c in heading for c in "\r\n#"):
         raise AgentError("Заголовок раздела должен быть одной строкой без #.")
     if content.strip().casefold() in before.casefold():
@@ -113,8 +119,13 @@ def preview(item: dict) -> str:
 
 
 class Proposals:
-    def __init__(self, store: Store, vault: Vault, trace: Trace, ttl_hours: int = 24):
-        self.store, self.vault, self.trace, self.ttl_hours = store, vault, trace, ttl_hours
+    def __init__(self, store: Store, vault: Vault, telemetry: Telemetry, ttl_hours: int = 24):
+        self.store, self.vault, self.telemetry, self.ttl_hours = (
+            store,
+            vault,
+            telemetry,
+            ttl_hours,
+        )
 
     def create(
         self,
@@ -176,7 +187,7 @@ class Proposals:
         item = self._insert(
             owner, rid, args.path, before, after, args.rationale, refs, proposal_id=proposal_id
         )
-        self.trace.event(rid, "proposal_created", proposal_id=item["id"], path=args.path)
+        self.telemetry.event(rid, "proposal_created", proposal_id=item["id"], path=args.path)
         return item
 
     def patch(
@@ -229,10 +240,12 @@ class Proposals:
         item = self._insert(
             owner, rid, args.path, before, after, args.rationale, refs, proposal_id=proposal_id
         )
-        self.trace.event(rid, "proposal_created", proposal_id=item["id"], path=args.path)
+        self.telemetry.event(rid, "proposal_created", proposal_id=item["id"], path=args.path)
         return item
 
     def _insert(self, owner, rid, path, before, after, rationale, refs, proposal_id=None, **extra):
+        if after is not None:
+            _reject_nul(after)
         now = time.time()
         item = {
             "id": proposal_id or uuid.uuid4().hex,
@@ -268,7 +281,7 @@ class Proposals:
         if item["expires"] < time.time():
             self.store.status(pid, "expired")
             raise AgentError("Предложение истекло. Отправьте запрос заново.")
-        self.trace.event(item["request_id"], "confirmation", proposal_id=pid, approve=approve)
+        self.telemetry.event(item["request_id"], "confirmation", proposal_id=pid, approve=approve)
         if not approve:
             self.store.status(pid, "rejected")
             return self.store.proposal(pid, owner)
@@ -284,10 +297,13 @@ class Proposals:
         except Conflict:
             self.store.status(pid, "stale")
             raise
+        except AgentError:
+            self.store.status(pid, "failed")
+            raise
         self.store.status(pid, "applied")
         if item["kind"] == "rollback":
             self.store.status(item["parent_id"], "rolled_back")
-        self.trace.event(item["request_id"], "applied", proposal_id=pid, path=item["path"])
+        self.telemetry.event(item["request_id"], "applied", proposal_id=pid, path=item["path"])
         return self.store.proposal(pid, owner)
 
     def rollback(self, pid: str, owner: int, request_id: str | None = None) -> dict:
@@ -329,4 +345,6 @@ class Proposals:
             self.store.status(item["id"], status)
             if status == "applied" and item["kind"] == "rollback":
                 self.store.status(item["parent_id"], "rolled_back")
-            self.trace.event(item["request_id"], "recovered", proposal_id=item["id"], status=status)
+            self.telemetry.event(
+                item["request_id"], "recovered", proposal_id=item["id"], status=status
+            )

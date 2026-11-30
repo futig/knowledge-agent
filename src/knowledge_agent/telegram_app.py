@@ -210,7 +210,11 @@ class TelegramUI:
             await query.edit_message_reply_markup(reply_markup=None)
             await self.show_result(query.message, result)
             for outcome in result["outcomes"]:
-                if outcome["id"] == pid and outcome["status"] == "applied":
+                if (
+                    outcome["id"] == pid
+                    and outcome["status"] == "applied"
+                    and outcome.get("kind") == "edit"
+                ):
                     uri = "obsidian://open?" + urlencode(
                         {"vault": self.service.settings.vault_path.name, "file": outcome["path"]}
                     )

@@ -22,6 +22,23 @@ def test_catalog_comes_from_decorated_functions_and_has_no_write_authority():
         assert not {"owner", "approved", "state", "agent", "call_id"} & properties.keys()
 
 
+def test_docstrings_and_literal_enum_reach_the_schema():
+    catalog = build_tools()
+    change = catalog["prepare_change"]
+    schema = change.get_input_schema().model_json_schema()
+    assert change.description == "Предложить новую заметку или дополнение раздела без записи файла."
+    assert schema["properties"]["operation"]["enum"] == ["create", "append_section"]
+    assert schema["properties"]["operation"]["description"].startswith("create")
+    assert schema["properties"]["content"]["description"] == "Новый Markdown-текст."
+    assert schema["additionalProperties"] is False
+    assert (
+        catalog["search_notes"]
+        .get_input_schema()
+        .model_json_schema()["properties"]["terms"]["description"]
+        .startswith("Слова")
+    )
+
+
 def test_tool_schema_rejects_injected_owner_and_approval(env):
     service, _, _ = env
     tool = build_tools(service.agent, {})["search_notes"]

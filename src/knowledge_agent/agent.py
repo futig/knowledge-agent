@@ -14,8 +14,8 @@ from .llm import Model
 from .models import AgentError, Conflict
 from .proposals import Proposals, preview
 from .storage import Store
+from .telemetry import Telemetry
 from .tools import TOOLS, build_tools
-from .trace import Trace
 from .vault import Vault, digest
 
 SYSTEM_PROMPT = """Ты — помощник по личной Markdown-базе знаний. Отвечай по-русски.
@@ -85,12 +85,12 @@ class Agent:
         vault: Vault,
         store: Store,
         proposals: Proposals,
-        trace: Trace,
+        telemetry: Telemetry,
         checkpoint_db: sqlite3.Connection,
         max_rounds: int = 10,
     ):
         self.model, self.vault, self.store = model, vault, store
-        self.proposals, self.trace, self.max_rounds = proposals, trace, max_rounds
+        self.proposals, self.telemetry, self.max_rounds = proposals, telemetry, max_rounds
         # Official serializer, strict allowlist, no pickle fallback. Supports native
         # messages and Interrupt objects as well as plain application state.
         self.saver = SqliteSaver(
@@ -116,8 +116,15 @@ class Agent:
         self.graph = builder.compile(checkpointer=self.saver)
 
     @staticmethod
-    def config(thread_id: str) -> dict:
-        return {"configurable": {"thread_id": thread_id}, "recursion_limit": 200}
+    def config(thread_id: str, callbacks: list | None = None) -> dict:
+        config = {
+            "configurable": {"thread_id": thread_id},
+            "recursion_limit": 200,
+            "metadata": {"langfuse_session_id": thread_id},
+        }
+        if callbacks:
+            config["callbacks"] = callbacks
+        return config
 
     @staticmethod
     def _turns(history) -> list[dict]:
@@ -154,7 +161,7 @@ class Agent:
             try:
                 summary = self.model.summarize(summary, self._turns(history[:-4]))
             except Exception:
-                self.trace.event(state["request_id"], "summary_error")
+                self.telemetry.event(state["request_id"], "summary_error")
                 summary = "История сокращена. При неоднозначности нужно уточнение."
             history = history[-4:]
             update = [RemoveMessage(id=REMOVE_ALL_MESSAGES), *history]
@@ -172,7 +179,6 @@ class Agent:
         }
 
     def _model(self, state: State):
-        self.trace.event(state["request_id"], "model_start", round=state["rounds"] + 1)
         if (
             state["rounds"] >= self.max_rounds
             or sum(len(json.dumps(m, ensure_ascii=False)) for m in state["messages"]) > 180000
@@ -244,7 +250,6 @@ class Agent:
         for call in calls:
             name = call.get("function", {}).get("name", "")
             arguments = call.get("function", {}).get("arguments", "{}")
-            self.trace.event(state["request_id"], "tool_call", tool=name, arguments=arguments)
             try:
                 if state["done"]:
                     raise AgentError("Ответ уже завершён.")
@@ -252,7 +257,7 @@ class Agent:
                     raise AgentError("Слишком много одновременных вызовов; вызывайте по одному.")
                 if len(arguments) > 25000:
                     raise AgentError("Аргументы инструмента слишком велики.")
-                with self.trace.telemetry.observe(name, kind="tool", input=arguments) as span:
+                with self.telemetry.observe(name, kind="tool", input=arguments) as span:
                     registry = build_tools(self, state, call["id"])
                     selected = registry.get(name)
                     if selected is None:
@@ -263,7 +268,6 @@ class Agent:
                 result = {"error": "Невалидные аргументы; используйте схему инструмента."}
             except AgentError as exc:
                 result = {"error": str(exc)}
-            self.trace.event(state["request_id"], "tool_result", tool=name, result=result)
             messages.append(
                 {
                     "role": "tool",
@@ -302,7 +306,7 @@ class Agent:
             for remaining in state["proposals"][state["review_index"] :]:
                 current = self.store.proposal(remaining, state["owner"])
                 if current["status"] in {"draft", "pending"}:
-                    self.trace.event(
+                    self.telemetry.event(
                         state["request_id"],
                         "confirmation",
                         proposal_id=remaining,
@@ -434,6 +438,7 @@ class Agent:
         thread_id: str,
         material: dict | None = None,
         proposal_id: str | None = None,
+        callbacks: list | None = None,
     ) -> State:
         initial: State = {
             "owner": owner,
@@ -456,11 +461,15 @@ class Agent:
             "review_again": False,
             "completed": False,
         }
-        return self.graph.invoke(initial, config=self.config(thread_id), durability="sync")
+        return self.graph.invoke(
+            initial, config=self.config(thread_id, callbacks), durability="sync"
+        )
 
-    def resume(self, thread_id: str, decision: dict | None = None) -> State:
+    def resume(
+        self, thread_id: str, decision: dict | None = None, callbacks: list | None = None
+    ) -> State:
         return self.graph.invoke(
             Command(resume=decision) if decision is not None else None,
-            config=self.config(thread_id),
+            config=self.config(thread_id, callbacks),
             durability="sync",
         )

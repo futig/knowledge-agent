@@ -5,8 +5,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from knowledge_agent.telemetry import Telemetry
-from knowledge_agent.trace import Trace
+from knowledge_agent.telemetry import Telemetry, mask_content
+
+from .conftest import finish
 
 
 class FakeClient:
@@ -60,12 +61,9 @@ def test_business_exception_propagates_without_exporting_its_text():
     assert client.span.update.call_args.kwargs["status_message"] == "ValueError"
 
 
-def test_disabled_jsonl_still_mirrors_events_to_langfuse(tmp_path):
+def test_domain_events_are_mirrored_to_langfuse():
     client = FakeClient()
-    path = tmp_path / "trace.jsonl"
-    trace = Trace(path, telemetry=Telemetry(client), enabled=False)
-    trace.event("a" * 32, "confirmation", proposal_id="proposal", approve=True)
-    assert not path.exists()
+    Telemetry(client).event("a" * 32, "confirmation", proposal_id="proposal", approve=True)
     assert client.calls[0]["name"] == "event.confirmation"
     assert client.calls[0]["metadata"] == {"proposal_id": "proposal", "approve": True}
 
@@ -90,7 +88,7 @@ def test_real_sdk_v5_exports_nested_graph_spans_without_network(env):
         span_exporter=exporter,
     )
     telemetry = Telemetry(client)
-    service.telemetry = service.trace.telemetry = telemetry
+    service.telemetry = service.agent.telemetry = service.proposals.telemetry = telemetry
     config = service.settings.model_copy(update={"llm_api_key": SecretStr("test-key")})
     model = APIModel(config, telemetry)
     service.model = service.agent.model = model
@@ -150,3 +148,47 @@ def test_real_sdk_v5_exports_nested_graph_spans_without_network(env):
     assert "private question" not in str([s.attributes for s in spans])
     assert result["metrics"]["token_usage"]["input_tokens"] == 20
     assert result["metrics"]["token_usage"]["output_tokens"] == 10
+
+
+def test_langgraph_callbacks_export_node_spans_without_content(env):
+    pytest.importorskip("langfuse")
+    from langfuse import Langfuse
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    service, model, _ = env
+    exporter = InMemorySpanExporter()
+    public_key = "pk-lf-test-" + uuid.uuid4().hex
+    client = Langfuse(
+        public_key=public_key,
+        secret_key="test-secret",
+        base_url="http://localhost:1",
+        tracer_provider=TracerProvider(),
+        span_exporter=exporter,
+        mask=mask_content,
+    )
+    telemetry = Telemetry(client, capture_content=False, public_key=public_key)
+    service.telemetry = service.agent.telemetry = service.proposals.telemetry = telemetry
+    model.actions = [
+        ("read_note", {"path": "RAG.md", "start_line": 1}),
+        finish("Ответ по базе."),
+    ]
+    result = service.ask(42, "private question")
+    client.flush()
+    spans = exporter.get_finished_spans()
+    assert {s.name for s in spans} >= {
+        "LangGraph",
+        "prepare",
+        "model",
+        "tools",
+        "read_note",
+        "finish_answer",
+    }
+    assert all(f"{s.context.trace_id:032x}" == result["request_id"] for s in spans)
+    request_span = next(s for s in spans if s.name == "agent.request")
+    graph_span = next(s for s in spans if s.name == "LangGraph")
+    assert graph_span.parent.span_id == request_span.context.span_id
+    attributes = str([s.attributes for s in spans])
+    assert "private question" not in attributes
+    assert "Ответ по базе" not in attributes
+    assert "sha256" in attributes
