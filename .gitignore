@@ -17,5 +17,4 @@ vault/
 !requirements-dev.lock
 !requirements-langfuse.lock
 local
-scripts
-reports
+vault
