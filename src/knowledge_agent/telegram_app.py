@@ -1,7 +1,7 @@
 import asyncio
 import logging
+from contextlib import suppress
 from pathlib import PurePosixPath
-from urllib.parse import urlencode
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
 from telegram.constants import ChatAction, ChatType
@@ -23,15 +23,19 @@ HELP = """Я ищу и сопоставляю заметки в вашей Markd
 Отправьте вопрос или .md/.txt-файл с задачей в подписи.
 Без подписи сравню материал с базой и предложу дополнения.
 /ingest <текст> — сравнить вставленный конспект с базой.
+/notes [папка] — список путей заметок, без участия модели.
+/note <путь> — отправить заметку файлом без участия модели.
 /pending — показать ожидающие предложения и полный diff.
 /rollback <ID> — подготовить откат применённой правки.
 /cancel — отменить текущую задачу.
 /retry — продолжить задачу после ошибки.
-/new — начать новый диалог и отменить текущую задачу.
+/new — очистить историю диалога и checkpoint-и, отменить текущую задачу.
 /status — проверить состояние.
 
 Запись происходит только после кнопки «Применить этот diff».
 Проверьте полный файл .diff перед подтверждением.
+Пока diff ожидает решения, текстовая инструкция изменяет именно этот черновик;
+новый запрос можно отправить после подтверждения или /cancel.
 Ссылки note:путь:L1-L5 указывают строки исходной версии заметки.
 Материалы material:ID сохраняются локально и доступны через /source <ID>.
 """
@@ -88,10 +92,34 @@ class TelegramUI:
         with self.service.lock:
             self.service.bind_preview(item["id"], self.owner, shown.chat_id, shown.message_id)
 
-    async def show_result(self, message, result: dict):
-        await send_text(message, result["answer"])
+    async def show_result(self, message, result: dict, *, announce: bool = True):
+        if announce:
+            await send_text(message, result["answer"])
         for item in result["proposals"]:
+            # Do not send a second copy of a diff that is already bound to a
+            # Telegram message. /pending still re-sends it explicitly.
+            if item.get("message_id"):
+                continue
             await self.show_proposal(message, item)
+
+    async def revise(self, message, context, item: dict, instruction: str):
+        await context.bot.send_chat_action(message.chat_id, ChatAction.TYPING)
+        result = await asyncio.to_thread(self.service.revise, item["id"], self.owner, instruction)
+        if result["old_message_id"] is not None:
+            with suppress(Exception):
+                await context.bot.edit_message_caption(
+                    chat_id=result["old_chat_id"],
+                    message_id=result["old_message_id"],
+                    caption=f"{item['path']}\nID: {item['id']}\nЗаменено новой версией.",
+                )
+            with suppress(Exception):
+                await context.bot.edit_message_reply_markup(
+                    chat_id=result["old_chat_id"],
+                    message_id=result["old_message_id"],
+                    reply_markup=None,
+                )
+        await send_text(message, result["answer"])
+        await self.show_proposal(message, result["proposal"])
 
     async def command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await self.guard(update):
@@ -123,7 +151,7 @@ class TelegramUI:
             elif name == "/new":
                 self.service.forget(self.owner)
                 await message.reply_text(
-                    "Контекст очищен, ожидающие предложения отменены. "
+                    "История диалога и checkpoint-и очищены, ожидающие предложения отменены. "
                     "Файлы и журнал применённых правок сохранены."
                 )
             elif name == "/rollback":
@@ -142,6 +170,36 @@ class TelegramUI:
                 await message.reply_document(
                     InputFile(material["body"].encode(), filename=f"material-{mid[:8]}.txt")
                 )
+            elif name == "/notes":
+                if len(context.args) > 1:
+                    raise AgentError("Используйте /notes [папка].")
+                prefix = context.args[0] if context.args else ""
+                with self.service.lock:
+                    paths = self.service.vault.list_paths(prefix)
+                if not paths:
+                    await message.reply_text("Заметок не найдено.")
+                else:
+                    body = "\n".join(paths)
+                    if len(body) <= 3500:
+                        await send_text(message, body)
+                    else:
+                        await message.reply_document(
+                            InputFile(body.encode(), filename="notes.txt"),
+                            caption=f"{len(paths)} заметок",
+                        )
+            elif name == "/note":
+                if len(context.args) != 1:
+                    raise AgentError("Используйте /note <путь к .md>.")
+                path = context.args[0].removeprefix("note:")
+                with self.service.lock:
+                    raw = self.service.vault.read(path)
+                if raw is None:
+                    raise AgentError("Заметка не найдена.")
+                body = raw.decode("utf-8")
+                await message.reply_document(
+                    InputFile(raw, filename=PurePosixPath(path).name),
+                    caption=f"{path}\n{len(body.splitlines())} строк\nИсходный файл без изменений.",
+                )
             elif name == "/ingest":
                 body = message.text.partition(" ")[2].strip()
                 if not body:
@@ -159,6 +217,21 @@ class TelegramUI:
             return
         message = update.effective_message
         try:
+            pending = await asyncio.to_thread(self.service.pending, self.owner)
+            if pending:
+                if message.document:
+                    raise AgentError(
+                        "Сначала подтвердите или отклоните текущий diff; "
+                        "новый материал можно отправить после этого."
+                    )
+                text = (message.text or "").strip()
+                if not text:
+                    raise AgentError(
+                        "Ожидает подтверждения diff. Отправьте текстовую правку, "
+                        "нажмите кнопку или используйте /cancel."
+                    )
+                await self.revise(message, context, pending[0], text)
+                return
             self.service.ensure_idle(self.owner)
             body, name = None, "text"
             if message.document:
@@ -207,20 +280,45 @@ class TelegramUI:
                 query.message.message_id,
                 action == "yes",
             )
-            await query.edit_message_reply_markup(reply_markup=None)
-            await self.show_result(query.message, result)
+            with suppress(Exception):
+                await query.edit_message_reply_markup(reply_markup=None)
+            outcome = next(
+                (item for item in result["outcomes"] if item["id"] == pid),
+                None,
+            )
+            if outcome:
+                label = {
+                    "applied": "применено",
+                    "rejected": "отклонено",
+                    "expired": "истекло",
+                    "stale": "устарело, не применено",
+                    "failed": "не применено",
+                    "rolled_back": "уже отменено откатом",
+                }.get(outcome["status"], outcome["status"])
+                with suppress(Exception):
+                    await query.edit_message_caption(
+                        caption=f"{outcome['path']}\nРешение: {label}."
+                    )
+            # The caption already states the decision. Do not repeat "Готово"
+            # or "Изменения не применены" in a separate message; still show the
+            # next proposal or a real error.
+            quiet = bool(
+                outcome
+                and outcome["status"] in {"applied", "rejected", "rolled_back"}
+                and not outcome.get("error")
+            )
+            await self.show_result(query.message, result, announce=not quiet)
             for outcome in result["outcomes"]:
                 if (
                     outcome["id"] == pid
                     and outcome["status"] == "applied"
                     and outcome.get("kind") == "edit"
                 ):
-                    uri = "obsidian://open?" + urlencode(
-                        {"vault": self.service.settings.vault_path.name, "file": outcome["path"]}
-                    )
-                    await query.message.reply_text(f"Откат: /rollback {pid}\nObsidian: {uri}")
+                    await query.message.reply_text(f"Откат: /rollback {pid}")
         except AgentError as exc:
             await query.message.reply_text(str(exc))
+            with suppress(Exception):
+                await query.edit_message_reply_markup(reply_markup=None)
 
     async def error(self, update: object, context: ContextTypes.DEFAULT_TYPE):
         # Never log exception strings: Telegram transport errors may contain a token URL.
@@ -255,6 +353,8 @@ def build_application(service: Service) -> Application:
         "retry",
         "rollback",
         "source",
+        "notes",
+        "note",
         "ingest",
     ):
         app.add_handler(CommandHandler(name, ui.command))

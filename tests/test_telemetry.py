@@ -68,7 +68,7 @@ def test_domain_events_are_mirrored_to_langfuse():
     assert client.calls[0]["metadata"] == {"proposal_id": "proposal", "approve": True}
 
 
-def test_real_sdk_v5_exports_nested_graph_spans_without_network(env):
+def test_real_sdk_v5_exports_manual_spans_without_network(env):
     pytest.importorskip("langfuse")
     from langfuse import Langfuse
     from openai.types.chat import ChatCompletion
@@ -97,8 +97,9 @@ def test_real_sdk_v5_exports_nested_graph_spans_without_network(env):
         (
             "finish_answer",
             {
-                "answer": "Ответ по базе",
-                "citations": [{"source_id": "note:RAG.md", "start_line": 1, "end_line": 3}],
+                "conclusion": "Ответ по базе.",
+                "points": ["Пункт один.", "Пункт два."],
+                "sources": [{"source_id": "note:RAG.md"}],
                 "insufficient_evidence": False,
                 "clarification": False,
             },
@@ -139,8 +140,6 @@ def test_real_sdk_v5_exports_nested_graph_spans_without_network(env):
     assert {s.name for s in spans} >= {
         "agent.request",
         "agent.decision",
-        "read_note",
-        "finish_answer",
     }
     assert all(f"{s.context.trace_id:032x}" == result["request_id"] for s in spans)
     root = next(s for s in spans if s.name == "agent.request")
@@ -184,6 +183,8 @@ def test_langgraph_callbacks_export_node_spans_without_content(env):
         "read_note",
         "finish_answer",
     }
+    assert sum(s.name == "read_note" for s in spans) == 1
+    assert sum(s.name == "finish_answer" for s in spans) == 1
     assert all(f"{s.context.trace_id:032x}" == result["request_id"] for s in spans)
     request_span = next(s for s in spans if s.name == "agent.request")
     graph_span = next(s for s in spans if s.name == "LangGraph")

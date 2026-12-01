@@ -243,6 +243,31 @@ class Proposals:
         self.telemetry.event(rid, "proposal_created", proposal_id=item["id"], path=args.path)
         return item
 
+    def revise(self, pid: str, owner: int, after_text: str) -> dict:
+        """Replace a pending draft with a user-requested revision.
+
+        The file is not touched: only the approved diff changes. The same proposal
+        ID keeps the paused graph valid; the old Telegram document is rebound by UI.
+        """
+        item = self.store.proposal(pid, owner)
+        if item["status"] not in {"draft", "pending"}:
+            raise AgentError("Обновлять можно только текущее предложение.")
+        _reject_nul(after_text)
+        if not after_text.strip():
+            raise AgentError("Пустой результат ревизии.")
+        if after_text == item["after_text"]:
+            raise AgentError("Черновик не изменился; уточните инструкцию.")
+        if len(after_text.encode()) > self.vault.max_bytes:
+            raise AgentError("Результат превышает лимит размера заметки.")
+        self.store.revise_proposal(
+            pid,
+            after_text,
+            digest(after_text.encode()),
+            time.time() + self.ttl_hours * 3600,
+        )
+        self.telemetry.event(item["request_id"], "proposal_revised", proposal_id=pid)
+        return self.store.proposal(pid, owner)
+
     def _insert(self, owner, rid, path, before, after, rationale, refs, proposal_id=None, **extra):
         if after is not None:
             _reject_nul(after)

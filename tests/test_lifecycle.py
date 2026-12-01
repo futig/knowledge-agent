@@ -1,7 +1,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
@@ -32,6 +32,14 @@ def test_full_restart_preserves_native_interrupt_and_approval(env, native_propos
         restarted.close()
 
 
+def test_apply_replaces_long_preview_answer_with_short_status(env, native_proposal):
+    service, _, _ = env
+    service.bind_preview(native_proposal["id"], 42, 42, 10)
+    result = service.decide(native_proposal["id"], 42, 42, 10, True)
+    assert result["answer"].startswith("Готово.")
+    assert "Ответ по базе." not in result["answer"]
+
+
 def test_context_compaction_is_checkpointed_and_preserves_recent_goals(env):
     service, model, _ = env
     history = []
@@ -60,10 +68,23 @@ def test_new_context_cancels_pending_and_rotates_thread(env, native_proposal):
     assert not service.pending(42)
     assert service.snapshot(42).config["configurable"]["thread_id"] != old_thread
     assert not service.snapshot(42).values["history"]
+    assert old_thread not in {
+        item.config["configurable"]["thread_id"] for item in service.agent.saver.list(None)
+    }
     assert service.store.proposal(native_proposal["id"], 42)["status"] == "rejected"
     assert (vault / "RAG.md").read_bytes() == before
     with pytest.raises(AgentError):
         service.decide(native_proposal["id"], 42, 42, 10, True)
+
+
+def test_forget_deletes_all_previous_threads(env):
+    service, _, _ = env
+    first = service.snapshot(42).config["configurable"]["thread_id"]
+    service.forget(42)
+    second = service.snapshot(42).config["configurable"]["thread_id"]
+    service.forget(42)
+    threads = {item.config["configurable"]["thread_id"] for item in service.agent.saver.list(None)}
+    assert first not in threads and second not in threads
 
 
 def test_model_loop_is_bounded(env):
@@ -72,6 +93,90 @@ def test_model_loop_is_bounded(env):
     result = service.ask(42, "Ищи бесконечно")
     assert len(model.seen) == service.settings.max_tool_rounds
     assert "лимит" in result["answer"]
+    assert "/pending" not in result["answer"]
+    assert "Остался последний раунд" in model.seen[-1][-1]["content"]
+
+
+def test_revise_pending_diff_updates_text_without_writing(env, native_proposal):
+    service, model, vault = env
+    pid = native_proposal["id"]
+    service.bind_preview(pid, 42, 42, 10)
+    before = (vault / "RAG.md").read_bytes()
+    revised = native_proposal["after_text"].replace(
+        "Используйте точные термины.", "Используйте точные термины и синонимы."
+    )
+    model.revision = revised
+    result = service.revise(pid, 42, "Добавь синонимы")
+    assert result["old_message_id"] == 10
+    assert model.revisions[-1]["instruction"] == "Добавь синонимы"
+    item = service.store.proposal(pid, 42)
+    assert item["after_text"] == revised
+    assert item["message_id"] is None
+    assert (vault / "RAG.md").read_bytes() == before
+    assert service.pending(42)[0]["id"] == pid
+    assert service.snapshot(42).next
+    service.bind_preview(pid, 42, 42, 11)
+    service.decide(pid, 42, 42, 11, True)
+    assert (vault / "RAG.md").read_text() == revised
+
+
+def test_failed_revision_restores_old_diff_binding(env, native_proposal):
+    service, model, vault = env
+    pid = native_proposal["id"]
+    service.bind_preview(pid, 42, 42, 10)
+    before = (vault / "RAG.md").read_bytes()
+    model.revise = Mock(side_effect=RuntimeError("boom"))
+    with pytest.raises(AgentError) as error:
+        service.revise(pid, 42, "Сломай")
+    assert "обновить" in str(error.value)
+    item = service.store.proposal(pid, 42)
+    assert item["status"] == "pending"
+    assert item["message_id"] == 10
+    assert (vault / "RAG.md").read_bytes() == before
+
+
+def test_revision_rejects_changed_base_without_model_call(env, native_proposal):
+    service, model, vault = env
+    pid = native_proposal["id"]
+    service.bind_preview(pid, 42, 42, 10)
+    model.revision = "# changed\n"
+    (vault / "RAG.md").write_text("# changed outside the agent\n")
+    with pytest.raises(AgentError) as error:
+        service.revise(pid, 42, "Поправь")
+    assert "изменился" in str(error.value)
+    assert not model.revisions
+    assert service.store.proposal(pid, 42)["message_id"] == 10
+
+
+def test_revise_new_note_draft_and_create_on_confirmation(env):
+    service, model, vault = env
+    model.actions = [
+        ("read_note", {"path": "RAG.md", "start_line": 1}),
+        (
+            "prepare_change",
+            {
+                "path": "New.md",
+                "operation": "create",
+                "heading": "",
+                "content": "# New\n\n## На собеседовании\n\nВопрос.\n",
+                "rationale": "Новая заметка.",
+                "citations": [{"source_id": "note:RAG.md", "start_line": 1, "end_line": 3}],
+            },
+        ),
+        finish(),
+    ]
+    result = service.ask(42, "Создай заметку")
+    pid = result["proposals"][0]["id"]
+    service.bind_preview(pid, 42, 42, 10)
+    revised = "# New\n\nБез раздела.\n\nИсточники дополнения:\n- note:RAG.md:L1-L3\n"
+    model.revision = revised
+    service.revise(pid, 42, "Убери раздел «На собеседовании»")
+    item = service.store.proposal(pid, 42)
+    assert item["before_text"] is None and item["after_text"] == revised
+    assert not (vault / "New.md").exists()
+    service.bind_preview(pid, 42, 42, 11)
+    service.decide(pid, 42, 42, 11, True)
+    assert (vault / "New.md").read_text() == revised
 
 
 def test_stale_callback_replans_without_automatic_write(env, native_proposal):

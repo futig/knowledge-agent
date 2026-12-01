@@ -1,11 +1,13 @@
 """Application boundary: routing/auth bindings; execution and memory live in LangGraph."""
 
 import json
+import logging
 import os
 import sqlite3
 import threading
 import time
 import uuid
+from contextlib import suppress
 
 from filelock import FileLock, Timeout
 from langchain_core.messages import AIMessage, HumanMessage
@@ -17,7 +19,18 @@ from .models import AgentError
 from .proposals import Proposals
 from .storage import Store
 from .telemetry import Telemetry
-from .vault import Vault
+from .vault import Vault, digest
+
+LOG = logging.getLogger(__name__)
+
+
+def _clean_revision(text: str) -> str:
+    value = text.strip()
+    if value.startswith("```"):
+        lines = value.splitlines()
+        if len(lines) >= 2 and lines[0].startswith("```") and lines[-1].strip() == "```":
+            value = "\n".join(lines[1:-1]).strip()
+    return value.rstrip() + "\n"
 
 
 class Service:
@@ -208,6 +221,71 @@ class Service:
                 ),
             )
 
+    def revise(self, pid: str, owner: int, instruction: str) -> dict:
+        """Rewrite the pending diff itself, without touching the vault.
+
+        The proposal ID stays stable: the graph is paused in ``review`` and will
+        apply whatever text is stored when the user finally confirms the new diff.
+        """
+        with self.lock:
+            items = self.pending(owner)
+            if not items or items[0]["id"] != pid:
+                raise AgentError("Предложение уже обработано или не является текущим.")
+            item = items[0]
+            if item["kind"] == "rollback":
+                raise AgentError("Это предложение отката; подтвердите или отклоните его.")
+            if not item.get("after_text"):
+                raise AgentError("У предложения нет текста для ревизии.")
+            if not instruction.strip() or len(instruction.encode()) > self.settings.max_input_bytes:
+                raise AgentError("Пустая инструкция или превышен лимит текста.")
+            raw = self.vault.read(item["path"])
+            if item["before_text"] is None:
+                if raw is not None:
+                    raise AgentError("Заметка уже существует; отправьте запрос заново.")
+            elif raw is None or digest(raw) != item["base_hash"]:
+                raise AgentError("Файл изменился после подготовки diff; отправьте запрос заново.")
+            old_chat, old_message = item["chat_id"], item["message_id"]
+            # Old buttons must not confirm a draft that is being replaced.
+            self.store.unbind_preview(pid)
+            try:
+                with self.telemetry.observe(
+                    "agent.revision",
+                    kind="agent",
+                    trace_id=item["request_id"],
+                    metadata={"request_id": item["request_id"], "proposal_id": pid},
+                ) as span:
+                    try:
+                        raw = self.model.revise(item["after_text"], instruction, item["path"])
+                    except Exception as exc:
+                        self.telemetry.event(
+                            item["request_id"],
+                            "request_error",
+                            error_type=type(exc).__name__,
+                        )
+                        raise AgentError(
+                            "Не удалось обновить черновик. Попробуйте ещё раз."
+                        ) from exc
+                    revised = _clean_revision(raw)
+                    if (
+                        "Источники дополнения:" in item["after_text"]
+                        and "Источники дополнения:" not in revised
+                    ):
+                        raise AgentError("Ревизия потеряла блок источников; попробуйте ещё раз.")
+                    updated = self.proposals.revise(pid, owner, revised)
+                    span.update(output=updated["after_text"], metadata={"proposal_id": pid})
+            except BaseException:
+                with suppress(Exception):
+                    if old_chat is not None and old_message is not None:
+                        self.store.bind_preview(pid, owner, old_chat, old_message)
+                raise
+            return {
+                "request_id": item["request_id"],
+                "answer": "Черновик обновлён. Проверьте новую версию diff; файл не изменён.",
+                "proposal": updated,
+                "old_chat_id": old_chat,
+                "old_message_id": old_message,
+            }
+
     def decide(self, pid: str, owner: int, chat: int, message: int, approve: bool) -> dict:
         with self.lock:
             items = self.pending(owner)
@@ -304,8 +382,17 @@ class Service:
                     as_node="finalize",
                 )
 
+    def _agent_threads(self, owner: int) -> set[str]:
+        prefix = f"telegram:{owner}:"
+        return {
+            item.config["configurable"]["thread_id"]
+            for item in self.agent.saver.list(None)
+            if item.config["configurable"]["thread_id"].startswith(prefix)
+        }
+
     def forget(self, owner: int):
         with self.lock:
+            old_threads = self._agent_threads(owner)
             self.cancel(owner)
             thread_id = self.store.new_session(owner)
             self.agent.graph.update_state(
@@ -313,3 +400,8 @@ class Service:
                 {"owner": owner, "history": [], "summary": "", "completed": True},
                 as_node="finalize",
             )
+            for old_thread in old_threads:
+                try:
+                    self.agent.saver.delete_thread(old_thread)
+                except Exception as exc:
+                    LOG.warning("Checkpoint cleanup failed: %s", type(exc).__name__)

@@ -134,6 +134,22 @@ class Vault:
                     raise AgentError("База превышает лимит 5000 заметок.")
                 yield (Path(base) / name).relative_to(self.root).as_posix()
 
+    def list_paths(self, prefix: str = "") -> list[str]:
+        """Return visible note paths, optionally under one directory or exact file."""
+        value = prefix.strip()
+        if value:
+            if (
+                "\\" in value
+                or value.startswith("/")
+                or any(ord(c) < 32 or ord(c) == 127 for c in value)
+            ):
+                raise AgentError("Недопустимый префикс пути.")
+            parts = [part for part in value.split("/") if part]
+            if any(part in {".", ".."} or part.startswith(".") for part in parts):
+                raise AgentError("Разрешены только видимые пути внутри базы.")
+            value = value if value.endswith(".md") else "/".join(parts) + "/"
+        return [path for path in self.paths() if path.startswith(value)]
+
     def search(self, terms: list[str]) -> dict:
         normalized = []
         seen = set()

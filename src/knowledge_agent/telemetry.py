@@ -157,6 +157,7 @@ class Telemetry:
             "confirmation",
             "applied",
             "proposal_created",
+            "proposal_revised",
             "recovered",
             "request_error",
             "summary_error",

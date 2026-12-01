@@ -11,6 +11,36 @@ class Conflict(AgentError):
     pass
 
 
+def evidence_sha(
+    evidence: list[dict],
+    source_id: str,
+    start_line: int,
+    end_line: int,
+    *,
+    sha256: str | None = None,
+) -> str | None:
+    """Return a digest whose contiguous read ranges cover the citation, if any."""
+    if start_line > end_line:
+        return None
+    by_sha: dict[str, list[tuple[int, int]]] = {}
+    for item in evidence:
+        if item.get("source_id") == source_id:
+            by_sha.setdefault(item.get("sha256"), []).append((item["start_line"], item["end_line"]))
+    for digest, ranges in by_sha.items():
+        if not digest or (sha256 is not None and digest != sha256):
+            continue
+        cursor = start_line
+        for left, right in sorted(ranges):
+            if right < cursor:
+                continue
+            if left > cursor:
+                break
+            cursor = max(cursor, right + 1)
+            if cursor > end_line:
+                return digest
+    return None
+
+
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -19,6 +49,12 @@ class Citation(StrictModel):
     source_id: str = Field(min_length=1, max_length=300)
     start_line: int = Field(ge=1)
     end_line: int = Field(ge=1)
+
+
+class SourceRef(StrictModel):
+    """File-level source for an answer; line ranges are optional and not needed."""
+
+    source_id: str = Field(min_length=1, max_length=300)
 
 
 class ProposalArgs(StrictModel):

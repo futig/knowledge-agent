@@ -11,6 +11,18 @@ class Model(Protocol):
 
     def summarize(self, summary: str, turns: list[dict]) -> str: ...
 
+    def revise(self, draft: str, instruction: str, path: str = "") -> str: ...
+
+
+REVISE_PROMPT = """Ты редактируешь черновик Markdown-заметки, который ещё не записан в базу.
+Примени инструкцию пользователя только к этому черновику. Верни полный новый текст
+заметки, без пояснений и без обёртки ```.
+Сохрани frontmatter, wikilinks [[...]], раздел «Источники дополнения» и проверенные
+факты, если пользователь не просил их изменить. Не добавляй новые факты и источники,
+которых не было, и не придумывай содержание. Новые разделы допустимы только по
+прямой просьбе пользователя. Не меняй путь и не создавай файл.
+"""
+
 
 class APIModel:
     def __init__(self, settings: Settings, telemetry: Telemetry | None = None):
@@ -89,3 +101,22 @@ class APIModel:
             ],
         )
         return (response.choices[0].message.content or "")[:2000]
+
+    def revise(self, draft: str, instruction: str, path: str = "") -> str:
+        import json
+
+        response = self._create(
+            "agent.revise",
+            max_completion_tokens=8000,
+            messages=[
+                {"role": "system", "content": REVISE_PROMPT},
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {"path": path, "draft": draft, "instruction": instruction},
+                        ensure_ascii=False,
+                    ),
+                },
+            ],
+        )
+        return response.choices[0].message.content or ""

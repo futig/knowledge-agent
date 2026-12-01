@@ -29,6 +29,8 @@ class ScriptedModel:
     def __init__(self, actions=()):
         self.actions = list(actions)
         self.seen = []
+        self.revisions = []
+        self.revision = None
 
     def complete(self, messages, tools):
         self.seen.append(messages)
@@ -51,6 +53,12 @@ class ScriptedModel:
 
     def summarize(self, summary, turns):
         return "Пользователь изучает RAG; нужно уточнить открытый вопрос."
+
+    def revise(self, draft, instruction, path=""):
+        self.revisions.append({"draft": draft, "instruction": instruction, "path": path})
+        if self.revision is None:
+            raise AssertionError("Unexpected revision call")
+        return self.revision
 
 
 @pytest.fixture
@@ -98,10 +106,17 @@ def proposal(env):
     return service.proposals.create(args, 42, "test-request", evidence)
 
 
-def finish(answer="Ответ по базе.", paths=("RAG.md",), insufficient=False, clarification=False):
+def finish(
+    answer="Ответ по базе.",
+    paths=("RAG.md",),
+    insufficient=False,
+    clarification=False,
+):
+    points = [] if (insufficient or clarification) else ["Пункт один.", "Пункт два."]
     return "finish_answer", {
-        "answer": answer,
-        "citations": [{"source_id": "note:" + p, "start_line": 1, "end_line": 3} for p in paths],
+        "conclusion": answer,
+        "points": points,
+        "sources": [{"source_id": "note:" + p} for p in paths],
         "insufficient_evidence": insufficient,
         "clarification": clarification,
     }

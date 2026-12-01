@@ -15,6 +15,7 @@ from .conftest import finish
 
 
 def update(owner=42, chat_type="private", **message_fields):
+    message_fields.setdefault("document", None)
     message = SimpleNamespace(
         reply_text=AsyncMock(), reply_document=AsyncMock(), chat_id=42, **message_fields
     )
@@ -80,6 +81,94 @@ def test_preview_binds_to_actual_telegram_message(env, native_proposal):
     assert keyboard.inline_keyboard[0][0].callback_data == "yes:" + item["id"]
 
 
+def test_show_result_does_not_resend_bound_diff(env, native_proposal):
+    service, _, _ = env
+    service.bind_preview(native_proposal["id"], 42, 42, 10)
+    item = service.store.proposal(native_proposal["id"], 42)
+    message = SimpleNamespace(reply_text=AsyncMock(), reply_document=AsyncMock())
+    asyncio.run(
+        TelegramUI(service).show_result(
+            message,
+            {"answer": "Ожидает подтверждения.", "proposals": [item]},
+        )
+    )
+    message.reply_text.assert_awaited_once()
+    message.reply_document.assert_not_awaited()
+
+
+def test_text_while_pending_revises_current_diff(env, native_proposal):
+    service, model, vault = env
+    pid = native_proposal["id"]
+    service.bind_preview(pid, 42, 42, 10)
+    revised = native_proposal["after_text"].replace(
+        "Используйте точные термины.", "Короткая версия."
+    )
+    model.revision = revised
+    event = update(text="Сократи")
+    event.effective_message.reply_document = AsyncMock(
+        return_value=SimpleNamespace(chat_id=42, message_id=11)
+    )
+    bot = SimpleNamespace(
+        send_chat_action=AsyncMock(),
+        edit_message_caption=AsyncMock(),
+        edit_message_reply_markup=AsyncMock(),
+    )
+    asyncio.run(TelegramUI(service).message(event, SimpleNamespace(bot=bot)))
+    assert model.revisions[-1]["instruction"] == "Сократи"
+    bot.edit_message_caption.assert_awaited_once()
+    assert bot.edit_message_caption.await_args.kwargs["message_id"] == 10
+    assert "Заменено новой версией" in bot.edit_message_caption.await_args.kwargs["caption"]
+    bot.edit_message_reply_markup.assert_awaited_once()
+    event.effective_message.reply_document.assert_awaited_once()
+    item = service.store.proposal(pid, 42)
+    assert item["message_id"] == 11 and item["after_text"] == revised
+    assert (vault / "RAG.md").read_text() == native_proposal["before_text"]
+
+
+def test_document_while_pending_is_rejected_without_download(env, native_proposal):
+    service, _, _ = env
+    service.bind_preview(native_proposal["id"], 42, 42, 10)
+    document = SimpleNamespace(file_name="lecture.md", file_size=10, get_file=AsyncMock())
+    event = update(document=document)
+    asyncio.run(
+        TelegramUI(service).message(
+            event, SimpleNamespace(bot=SimpleNamespace(send_chat_action=AsyncMock()))
+        )
+    )
+    document.get_file.assert_not_called()
+    assert "Сначала подтвердите" in event.effective_message.reply_text.call_args.args[0]
+
+
+def test_applied_callback_does_not_repeat_status(env, native_proposal):
+    service, _, _ = env
+    pid = native_proposal["id"]
+    service.bind_preview(pid, 42, 42, 10)
+    message = SimpleNamespace(
+        chat_id=42,
+        message_id=10,
+        reply_text=AsyncMock(),
+        reply_document=AsyncMock(),
+    )
+    query = SimpleNamespace(
+        data="yes:" + pid,
+        message=message,
+        answer=AsyncMock(),
+        edit_message_reply_markup=AsyncMock(),
+        edit_message_caption=AsyncMock(),
+    )
+    event = SimpleNamespace(
+        effective_user=SimpleNamespace(id=42),
+        effective_chat=SimpleNamespace(type="private"),
+        callback_query=query,
+    )
+    asyncio.run(TelegramUI(service).callback(event, SimpleNamespace()))
+    texts = [call.args[0] for call in message.reply_text.await_args_list]
+    assert not any(text.startswith("Готово.") for text in texts)
+    assert not any("Obsidian:" in text for text in texts)
+    assert any(text.startswith("Откат:") for text in texts)
+    assert service.store.proposal(pid, 42)["status"] == "applied"
+
+
 def test_failed_preview_never_enables_confirmation(env, native_proposal):
     proposal = native_proposal
     service, _, _ = env
@@ -122,7 +211,45 @@ def test_application_can_build_without_network(env):
     service, _, _ = env
     app = build_application(service)
     assert app.concurrent_updates == 1  # one update at a time in current PTB
-    assert len(app.handlers[0]) == 12
+    assert len(app.handlers[0]) == 14
+
+
+def test_notes_command_lists_and_filters_paths_without_model(env):
+    service, model, vault = env
+    (vault / "01_language").mkdir()
+    (vault / "01_language" / "Functions.md").write_text("# Функции\n", encoding="utf-8")
+    event = update(text="/notes")
+    asyncio.run(TelegramUI(service).command(event, SimpleNamespace(args=[])))
+    text = event.effective_message.reply_text.call_args.args[0]
+    assert "RAG.md" in text and "Embeddings.md" in text and "01_language/Functions.md" in text
+    event = update(text="/notes 01_language")
+    asyncio.run(TelegramUI(service).command(event, SimpleNamespace(args=["01_language"])))
+    text = event.effective_message.reply_text.call_args.args[0]
+    assert "01_language/Functions.md" in text
+    assert "RAG.md" not in text
+    assert not model.seen
+
+
+def test_note_command_sends_exact_markdown_without_model(env):
+    service, model, vault = env
+    event = update(text="/note RAG.md")
+    context = SimpleNamespace(args=["RAG.md"])
+    asyncio.run(TelegramUI(service).command(event, context))
+    document = event.effective_message.reply_document.call_args.args[0]
+    assert document.filename == "RAG.md"
+    assert document.input_file_content == (vault / "RAG.md").read_bytes()
+    assert "11 строк" in event.effective_message.reply_document.call_args.kwargs["caption"]
+    assert not model.seen
+
+
+def test_note_command_rejects_missing_path_and_unknown_note(env):
+    service, _, _ = env
+    event = update(text="/note")
+    asyncio.run(TelegramUI(service).command(event, SimpleNamespace(args=[])))
+    assert "Используйте /note" in event.effective_message.reply_text.call_args.args[0]
+    event = update(text="/note missing.md")
+    asyncio.run(TelegramUI(service).command(event, SimpleNamespace(args=["missing.md"])))
+    assert "не найдена" in event.effective_message.reply_text.call_args.args[0]
 
 
 def test_openai_adapter_passes_strict_function_schemas(env):
@@ -185,11 +312,12 @@ def test_model_failure_is_sanitized_and_request_saved(env):
     assert snapshot.values["input"] == "Question"
 
 
-def test_unread_citation_is_rejected_then_clarification_succeeds(env):
+def test_unread_source_is_rejected_then_clarification_succeeds(env):
     service, model, _ = env
     model.actions = [finish(), finish("Не хватает прочитанных источников.", (), insufficient=True)]
     result = service.ask(42, "RAG?")
     assert "непрочитанные" in model.seen[1][-1]["content"]
+    assert "note:RAG.md" in model.seen[1][-1]["content"]
     assert "Не хватает" in result["answer"]
 
 

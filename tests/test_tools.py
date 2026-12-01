@@ -2,6 +2,7 @@ import pytest
 from langchain_core.tools import BaseTool
 from pydantic import ValidationError
 
+from knowledge_agent.models import AgentError, evidence_sha
 from knowledge_agent.tools import build_tools
 from knowledge_agent.vault import digest
 
@@ -39,11 +40,101 @@ def test_docstrings_and_literal_enum_reach_the_schema():
     )
 
 
+def test_prompt_redirects_catalog_and_file_views_to_commands():
+    from knowledge_agent.agent import SYSTEM_PROMPT
+
+    assert "/notes" in SYSTEM_PROMPT
+    assert "/note <путь>" in SYSTEM_PROMPT
+    assert "/help" in SYSTEM_PROMPT
+    assert "list_notes" not in SYSTEM_PROMPT
+    assert "inventory" not in SYSTEM_PROMPT
+
+
+def test_finish_answer_schema_is_structured_and_file_level():
+    schema = build_tools()["finish_answer"].get_input_schema().model_json_schema()
+    assert set(schema["properties"]) == {
+        "conclusion",
+        "points",
+        "sources",
+        "insufficient_evidence",
+        "clarification",
+    }
+    assert "citations" not in schema["properties"]
+    assert schema["properties"]["points"]["maxItems"] == 7
+    assert schema["properties"]["sources"]["items"]["$ref"].endswith("SourceRef")
+
+
 def test_tool_schema_rejects_injected_owner_and_approval(env):
     service, _, _ = env
     tool = build_tools(service.agent, {})["search_notes"]
     with pytest.raises(ValidationError):
         tool.invoke({"terms": ["RAG"], "owner": 99, "approved": True})
+
+
+def test_vault_list_paths_filters_without_reading_content(env):
+    service, _, vault = env
+    (vault / "01_language").mkdir()
+    (vault / "01_language" / "Functions.md").write_text("# Функции\n", encoding="utf-8")
+    assert service.vault.list_paths() == [
+        "Embeddings.md",
+        "RAG.md",
+        "01_language/Functions.md",
+    ]
+    assert service.vault.list_paths("01_language") == ["01_language/Functions.md"]
+    assert service.vault.list_paths("RAG.md") == ["RAG.md"]
+    with pytest.raises(AgentError):
+        service.vault.list_paths("../outside")
+
+
+def test_finish_answer_accepts_one_file_level_source(env):
+    service, _, vault = env
+    raw = (vault / "RAG.md").read_bytes()
+    state = {
+        "evidence": [
+            {"source_id": "note:RAG.md", "start_line": 1, "end_line": 3, "sha256": digest(raw)}
+        ],
+        "owner": 42,
+    }
+    tool = build_tools(service.agent, state)["finish_answer"]
+    result = tool.invoke(
+        {
+            "conclusion": "Вывод.",
+            "points": ["Пункт один.", "Пункт два."],
+            "sources": [{"source_id": "note:RAG.md"}, {"source_id": "note:RAG.md"}],
+            "insufficient_evidence": False,
+            "clarification": False,
+        }
+    )
+    assert result["status"] == "finished"
+    assert state["answer"].count("- note:RAG.md") == 1
+    assert ":L" not in state["answer"]
+
+
+def test_finish_answer_rejects_unread_source(env):
+    service, _, _ = env
+    state = {"evidence": [], "owner": 42}
+    tool = build_tools(service.agent, state)["finish_answer"]
+    with pytest.raises(AgentError, match="непрочитанные"):
+        tool.invoke(
+            {
+                "conclusion": "Вывод.",
+                "points": ["Пункт один.", "Пункт два."],
+                "sources": [{"source_id": "note:RAG.md"}],
+                "insufficient_evidence": False,
+                "clarification": False,
+            }
+        )
+
+
+def test_evidence_sha_requires_contiguous_read_ranges():
+    sha = "a" * 64
+    pages = [
+        {"source_id": "note:RAG.md", "start_line": 1, "end_line": 3, "sha256": sha},
+        {"source_id": "note:RAG.md", "start_line": 4, "end_line": 11, "sha256": sha},
+    ]
+    assert evidence_sha(pages, "note:RAG.md", 1, 11) == sha
+    gap = [pages[0], {**pages[1], "start_line": 5}]
+    assert evidence_sha(gap, "note:RAG.md", 1, 11) is None
 
 
 def test_tool_replay_reuses_staged_proposal_id(env):

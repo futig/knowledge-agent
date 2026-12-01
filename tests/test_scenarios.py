@@ -19,7 +19,8 @@ def test_01_exact_search(env):
         finish(),
     ]
     result = service.ask(42, "Что такое RAG?")
-    assert "note:RAG.md:L1-L3" in result["answer"]
+    assert "note:RAG.md" in result["answer"]
+    assert ":L" not in result["answer"]
     assert "RAG.md" in model.seen[1][-1]["content"]
     assert not result["proposals"]
 
@@ -142,11 +143,12 @@ def test_09_conflicting_material_is_not_silently_written(env):
         (
             "finish_answer",
             {
-                "answer": "Противоречие: материал отрицает поиск, "
+                "conclusion": "Противоречие: материал отрицает поиск, "
                 "а заметка описывает его использование. Уточните источник.",
-                "citations": [
-                    {"source_id": "material:contradiction", "start_line": 1, "end_line": 1},
-                    {"source_id": "note:RAG.md", "start_line": 3, "end_line": 3},
+                "points": [],
+                "sources": [
+                    {"source_id": "material:contradiction"},
+                    {"source_id": "note:RAG.md"},
                 ],
                 "insufficient_evidence": False,
                 "clarification": True,

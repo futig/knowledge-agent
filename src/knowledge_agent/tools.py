@@ -7,7 +7,15 @@ from langchain_core.tools import tool
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import BaseModel, ConfigDict, Field
 
-from .models import AgentError, Citation, Conflict, LineEdit, PatchArgs, ProposalArgs
+from .models import (
+    AgentError,
+    Citation,
+    Conflict,
+    LineEdit,
+    PatchArgs,
+    ProposalArgs,
+    SourceRef,
+)
 from .vault import digest
 
 
@@ -153,39 +161,65 @@ def build_tools(agent=None, state=None, call_id: str = ""):
 
     @tool(parse_docstring=True)
     def finish_answer(
-        answer: Annotated[str, Field(min_length=1, max_length=16000)],
-        citations: Annotated[list[Citation], Field(max_length=20)],
+        conclusion: Annotated[str, Field(min_length=1, max_length=800)],
+        points: Annotated[
+            list[Annotated[str, Field(min_length=1, max_length=500)]], Field(max_length=7)
+        ],
+        sources: Annotated[list[SourceRef], Field(max_length=20)],
         insufficient_evidence: bool,
         clarification: bool,
     ) -> dict:
         """Завершить исследование с проверенными источниками или признанием нехватки сведений.
 
         Args:
-            answer: Ответ пользователю.
-            citations: Только реально прочитанные диапазоны источников.
+            conclusion: Короткий ответ по существу вопроса; не описание заметки.
+            points: 3–7 конкретных фактов; каждый станет отдельным пунктом "- ".
+            sources: Реально прочитанные source_id, по одному на файл; диапазоны строк не нужны.
             insufficient_evidence: В базе недостаточно сведений для ответа.
-            clarification: Нужен уточняющий вопрос пользователю.
+            clarification: Нужен уточняющий вопрос или действие пользователя.
         """
-        for citation in citations:
-            if not any(
-                e["source_id"] == citation.source_id
-                and e["start_line"] <= citation.start_line <= citation.end_line <= e["end_line"]
-                for e in state["evidence"]
-            ):
-                raise AgentError("Ответ ссылается на непрочитанные строки.")
-        if not citations and not (insufficient_evidence or clarification):
-            raise AgentError("Фактическому ответу нужны источники или признание нехватки данных.")
-        for citation in citations:
-            if citation.source_id.startswith("note:"):
-                raw = agent.vault.read(citation.source_id[5:])
-                if raw is None or not any(
-                    e["source_id"] == citation.source_id
-                    and e["sha256"] == digest(raw)
-                    and e["start_line"] <= citation.start_line <= citation.end_line <= e["end_line"]
-                    for e in state["evidence"]
-                ):
+        unique = []
+        seen = set()
+        for source in sources:
+            if source.source_id not in seen:
+                seen.add(source.source_id)
+                unique.append(source)
+        missing = []
+        found = {}
+        for source in unique:
+            matches = [e for e in state["evidence"] if e["source_id"] == source.source_id]
+            if matches:
+                found[source.source_id] = matches
+            else:
+                missing.append(source.source_id)
+        if missing:
+            shown = ", ".join(missing[:3])
+            more = f" и ещё {len(missing) - 3}" if len(missing) > 3 else ""
+            raise AgentError(
+                f"Ответ ссылается на непрочитанные источники: {shown}{more}. "
+                "Прочитайте их через read_note/read_material или уберите из sources."
+            )
+        for source_id, matches in found.items():
+            if source_id.startswith("note:"):
+                raw = agent.vault.read(source_id[5:])
+                if raw is None or not any(e.get("sha256") == digest(raw) for e in matches):
                     raise Conflict("Источник ответа изменился; прочитайте его заново.")
-        refs = "\n".join(f"- {c.source_id}:L{c.start_line}-L{c.end_line}" for c in citations)
+            elif source_id.startswith("material:"):
+                try:
+                    body = agent.store.material(source_id[9:], state["owner"])["body"]
+                except AgentError as exc:
+                    raise Conflict("Источник ответа изменился; прочитайте его заново.") from exc
+                if not any(e.get("sha256") == digest(body.encode()) for e in matches):
+                    raise Conflict("Источник ответа изменился; прочитайте его заново.")
+        if not unique and not (insufficient_evidence or clarification):
+            raise AgentError("Фактическому ответу нужны источники или признание нехватки данных.")
+        clean_points = [point.strip() for point in points if point.strip()]
+        if not clarification and not insufficient_evidence and len(clean_points) < 2:
+            raise AgentError("Для фактического ответа нужно минимум 2 пункта в points.")
+        answer = conclusion.strip()
+        if clean_points:
+            answer += "\n\n" + "\n".join(f"- {point}" for point in clean_points)
+        refs = "\n".join(f"- {source.source_id}" for source in unique)
         state["answer"] = answer + ("\n\nИсточники:\n" + refs if refs else "")
         state["done"] = True
         return {"status": "finished"}

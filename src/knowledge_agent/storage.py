@@ -97,6 +97,21 @@ class Store:
                 (chat_id, message_id, proposal_id),
             )
 
+    def unbind_preview(self, proposal_id: str):
+        """Invalidate old diff buttons while a revised draft is being prepared."""
+        with self.db:
+            self.db.execute(
+                "UPDATE proposals SET chat_id=NULL,message_id=NULL WHERE id=?",
+                (proposal_id,),
+            )
+
+    def revise_proposal(self, proposal_id: str, after_text: str, after_hash: str, expires: float):
+        with self.db:
+            self.db.execute(
+                "UPDATE proposals SET after_text=?,after_hash=?,expires=? WHERE id=?",
+                (after_text, after_hash, expires, proposal_id),
+            )
+
     def pending(self, owner: int) -> list[dict]:
         """Domain inventory for cancellation/migration; UI uses the graph's active interrupt."""
         return [

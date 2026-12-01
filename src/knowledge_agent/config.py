@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     langfuse_secret_key: SecretStr = SecretStr("")
     langfuse_base_url: str = "https://cloud.langfuse.com"
     langfuse_capture_content: bool = False
-    max_tool_rounds: int = Field(default=10, ge=2, le=20)
+    max_tool_rounds: int = Field(default=10, ge=2, le=50)
     proposal_ttl_hours: int = Field(default=24, ge=1, le=168)
     max_note_bytes: int = Field(default=262144, ge=1024, le=1048576)
     max_input_bytes: int = Field(default=49152, ge=1024, le=131072)
