@@ -25,6 +25,11 @@ HELP = """Я ищу и сопоставляю заметки в вашей Markd
 /ingest <текст> — сравнить вставленный конспект с базой.
 /notes [папка] — список путей заметок, без участия модели.
 /note <путь> — отправить заметку файлом без участия модели.
+/tags — список тегов базы без участия модели.
+/tag <тег> — заметки с указанным тегом.
+/links <путь> — исходящие wikilinks заметки.
+/backlinks <путь> — заметки, ссылающиеся на указанную.
+/meta <путь> — заголовок, теги, алиасы, статус и счётчики ссылок.
 /pending — показать ожидающие предложения и полный diff.
 /rollback <ID> — подготовить откат применённой правки.
 /cancel — отменить текущую задачу, включая выполняющуюся.
@@ -247,6 +252,15 @@ class TelegramUI:
                 continue
             await self.show_proposal(message, item)
 
+    async def _send_lines(self, message, body: str, filename: str):
+        if len(body) <= 3500:
+            await send_text(message, body)
+        else:
+            await message.reply_document(
+                InputFile(body.encode(), filename=filename),
+                caption=f"Список во вложении ({len(body.splitlines())} строк)",
+            )
+
     async def revise(self, message, context, item: dict, instruction: str):
         await context.bot.send_chat_action(message.chat_id, ChatAction.TYPING)
 
@@ -381,6 +395,93 @@ class TelegramUI:
                     InputFile(raw, filename=PurePosixPath(path).name),
                     caption=f"{path}\n{len(body.splitlines())} строк\nИсходный файл без изменений.",
                 )
+            elif name == "/tags":
+                if context.args:
+                    raise AgentError("Используйте /tags без аргументов.")
+                self._require_idle_background()
+                with self.service.lock:
+                    data = self.service.vault.tags()
+                if not data["tags"]:
+                    await message.reply_text("Тегов не найдено.")
+                else:
+                    lines = [f"{item['tag']} — {item['count']}" for item in data["tags"]]
+                    if data["skipped"]:
+                        lines.append(f"Пропущено заметок: {data['skipped']}")
+                    await self._send_lines(message, "\n".join(lines), "tags.txt")
+            elif name == "/tag":
+                if len(context.args) != 1:
+                    raise AgentError("Используйте /tag <тег>.")
+                self._require_idle_background()
+                with self.service.lock:
+                    data = self.service.vault.notes_with_tag(context.args[0])
+                if not data["paths"]:
+                    await message.reply_text("Заметок с таким тегом не найдено.")
+                else:
+                    await self._send_lines(message, "\n".join(data["paths"]), "tagged.txt")
+            elif name == "/links":
+                if len(context.args) != 1:
+                    raise AgentError("Используйте /links <путь к .md>.")
+                self._require_idle_background()
+                path = context.args[0].removeprefix("note:")
+                with self.service.lock:
+                    data = self.service.vault.note_links(path)
+                if not data["links"]:
+                    await message.reply_text("Исходящих ссылок нет.")
+                else:
+                    status_labels = {
+                        "missing": "не найдена",
+                        "ambiguous": "неоднозначно",
+                    }
+                    lines = []
+                    for link in data["links"]:
+                        heading = f"#{link['heading']}" if link["heading"] else ""
+                        outcome = link["resolved"] or status_labels.get(
+                            link["status"], link["status"]
+                        )
+                        line = f"L{link['line']}: [[{link['target']}{heading}]] → {outcome}"
+                        if link["alias"]:
+                            line += f" (alias: {link['alias']})"
+                        lines.append(line)
+                    await self._send_lines(message, "\n".join(lines), "links.txt")
+            elif name == "/backlinks":
+                if len(context.args) != 1:
+                    raise AgentError("Используйте /backlinks <путь к .md>.")
+                self._require_idle_background()
+                path = context.args[0].removeprefix("note:")
+                with self.service.lock:
+                    data = self.service.vault.backlinks(path)
+                if not data["backlinks"]:
+                    await message.reply_text("Обратных ссылок нет.")
+                else:
+                    lines = []
+                    for item in data["backlinks"]:
+                        line = f"{item['path']}:L{item['line']}"
+                        if item["heading"]:
+                            line += f" → {item['heading']}"
+                        if item["alias"]:
+                            line += f" (alias: {item['alias']})"
+                        lines.append(line)
+                    if data["skipped"]:
+                        lines.append(f"Пропущено заметок: {data['skipped']}")
+                    await self._send_lines(message, "\n".join(lines), "backlinks.txt")
+            elif name == "/meta":
+                if len(context.args) != 1:
+                    raise AgentError("Используйте /meta <путь к .md>.")
+                self._require_idle_background()
+                path = context.args[0].removeprefix("note:")
+                with self.service.lock:
+                    parsed = self.service.vault.read_note_info(path)
+                lines = [
+                    f"Путь: {path}",
+                    f"Заголовок: {parsed.title or '—'}",
+                    f"Теги: {', '.join(parsed.tags) or '—'}",
+                    f"Алиасы: {', '.join(parsed.aliases) or '—'}",
+                    f"Статус: {parsed.status or '—'}",
+                    f"Исходящих ссылок: {len(parsed.links)}",
+                ]
+                if parsed.errors:
+                    lines.append("Ошибки: " + "; ".join(parsed.errors[:3]))
+                await send_text(message, "\n".join(lines))
             elif name == "/ingest":
                 self._require_idle_background()
                 body = message.text.partition(" ")[2].strip()
@@ -564,6 +665,11 @@ def build_application(service: Service) -> Application:
         "source",
         "notes",
         "note",
+        "tags",
+        "tag",
+        "links",
+        "backlinks",
+        "meta",
         "ingest",
     ):
         app.add_handler(CommandHandler(name, ui.command))

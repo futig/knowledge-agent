@@ -5,6 +5,7 @@ import time
 import uuid
 
 from .models import AgentError, Conflict, LineEdit, PatchArgs, ProposalArgs
+from .notes import validate_note
 from .storage import Store
 from .telemetry import Telemetry
 from .vault import Vault, digest, validate_path
@@ -182,6 +183,7 @@ class Proposals:
             after += addition
         else:
             after = append_section(before, args.heading, args.content + addition)
+        self._validate_markdown(after, args.path)
         if len(after.encode()) > self.vault.max_bytes:
             raise AgentError("Результат превышает лимит размера заметки.")
         item = self._insert(
@@ -235,6 +237,7 @@ class Proposals:
                 raise AgentError("Заменяемый диапазон не был прочитан через read_note.")
         before = raw.decode("utf-8")
         after = replace_lines(before, args.edits)
+        self._validate_markdown(after, args.path)
         if len(after.encode()) > self.vault.max_bytes:
             raise AgentError("Результат превышает лимит размера заметки.")
         item = self._insert(
@@ -259,6 +262,7 @@ class Proposals:
             raise AgentError("Черновик не изменился; уточните инструкцию.")
         if len(after_text.encode()) > self.vault.max_bytes:
             raise AgentError("Результат превышает лимит размера заметки.")
+        self._validate_markdown(after_text, item["path"])
         self.store.revise_proposal(
             pid,
             after_text,
@@ -267,6 +271,12 @@ class Proposals:
         )
         self.telemetry.event(item["request_id"], "proposal_revised", proposal_id=pid)
         return self.store.proposal(pid, owner)
+
+    @staticmethod
+    def _validate_markdown(after: str, path: str) -> None:
+        errors = validate_note(after)
+        if errors:
+            raise AgentError(f"Проверка заметки {path} не пройдена: " + "; ".join(errors[:3]))
 
     def _insert(self, owner, rid, path, before, after, rationale, refs, proposal_id=None, **extra):
         if after is not None:

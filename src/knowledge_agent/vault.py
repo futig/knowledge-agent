@@ -7,6 +7,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath
 
 from .models import AgentError, Conflict
+from .notes import ParsedNote, parse_note, resolve_wikilink
 from .search import (
     PHRASE_BOOST,
     QueryTerm,
@@ -195,10 +196,13 @@ class Vault:
                 skipped += 1
                 continue
             readable += 1
-            doc_tokens = tokenize(text)
+            parsed = parse_note(text)
+            doc_tokens = tokenize(parsed.body)
             path_tokens = tokenize(path)
-            lines = text.splitlines()
+            lines = parsed.body.splitlines()
             title_tokens = document_title_tokens(lines, path)
+            meta_tokens = tokenize("\n".join([parsed.title or "", *parsed.aliases, *parsed.tags]))
+            title_tokens = list(dict.fromkeys([*title_tokens, *meta_tokens]))
             total_length += len(doc_tokens)
             doc_tf = Counter(token for token in doc_tokens if token in query_stems)
             path_tf = Counter(token for token in path_tokens if token in query_stems)
@@ -288,3 +292,113 @@ class Vault:
             if len(snippets) >= limit:
                 break
         return snippets
+
+    def read_note_info(self, path: str) -> ParsedNote:
+        raw = self.read(path)
+        if raw is None:
+            raise AgentError("Заметка не найдена.")
+        return parse_note(raw.decode("utf-8"))
+
+    def note_links(self, path: str) -> dict:
+        parsed = self.read_note_info(path)
+        paths = set(self.paths())
+        links = []
+        for link in parsed.links:
+            resolved, status = resolve_wikilink(link.target, path, paths)
+            links.append(
+                {
+                    "line": link.line,
+                    "target": link.target,
+                    "heading": link.heading,
+                    "alias": link.alias,
+                    "embed": link.embed,
+                    "resolved": resolved,
+                    "status": status,
+                }
+            )
+        return {
+            "path": path,
+            "title": parsed.title,
+            "tags": list(parsed.tags),
+            "aliases": list(parsed.aliases),
+            "status": parsed.status,
+            "links": links,
+            "errors": list(parsed.errors),
+        }
+
+    def backlinks(self, path: str) -> dict:
+        raw = self.read(path)
+        if raw is None:
+            raise AgentError("Заметка не найдена.")
+        paths = list(self.paths())
+        path_set = set(paths)
+        found = []
+        skipped = 0
+        for source in paths:
+            try:
+                source_raw = self.read(source)
+                if source_raw is None:
+                    continue
+                parsed = parse_note(source_raw.decode("utf-8"))
+            except AgentError:
+                skipped += 1
+                continue
+            for link in parsed.links:
+                resolved, status = resolve_wikilink(link.target, source, path_set)
+                if status == "ok" and resolved == path:
+                    found.append(
+                        {
+                            "path": source,
+                            "line": link.line,
+                            "heading": link.heading,
+                            "alias": link.alias,
+                            "embed": link.embed,
+                        }
+                    )
+        found.sort(key=lambda item: (item["path"], item["line"]))
+        return {"path": path, "backlinks": found, "skipped": skipped}
+
+    def tags(self) -> dict:
+        counts: Counter = Counter()
+        total = 0
+        skipped = 0
+        for path in self.paths():
+            try:
+                raw = self.read(path)
+                if raw is None:
+                    continue
+                parsed = parse_note(raw.decode("utf-8"))
+            except AgentError:
+                skipped += 1
+                continue
+            total += 1
+            for tag in parsed.tags:
+                counts[tag] += 1
+        return {
+            "tags": [
+                {"tag": tag, "count": count}
+                for tag, count in sorted(counts.items(), key=lambda pair: pair[0].casefold())
+            ],
+            "notes": total,
+            "skipped": skipped,
+        }
+
+    def notes_with_tag(self, tag: str) -> dict:
+        needle = tag.strip().lstrip("#").strip()
+        if not needle:
+            raise AgentError("Укажите тег.")
+        key = needle.casefold()
+        paths = []
+        skipped = 0
+        for path in self.paths():
+            try:
+                raw = self.read(path)
+                if raw is None:
+                    continue
+                parsed = parse_note(raw.decode("utf-8"))
+            except AgentError:
+                skipped += 1
+                continue
+            if any(item.casefold() == key for item in parsed.tags):
+                paths.append(path)
+        return {"tag": needle, "paths": paths, "skipped": skipped}

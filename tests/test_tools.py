@@ -45,6 +45,8 @@ def test_prompt_redirects_catalog_and_file_views_to_commands():
 
     assert "/notes" in SYSTEM_PROMPT
     assert "/note <путь>" in SYSTEM_PROMPT
+    assert "/tags" in SYSTEM_PROMPT and "/backlinks" in SYSTEM_PROMPT
+    assert "/meta <путь>" in SYSTEM_PROMPT
     assert "/help" in SYSTEM_PROMPT
     assert "list_notes" not in SYSTEM_PROMPT
     assert "inventory" not in SYSTEM_PROMPT
