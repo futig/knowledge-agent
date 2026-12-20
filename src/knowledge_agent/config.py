@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     proposal_ttl_hours: int = Field(default=24, ge=1, le=168)
     max_note_bytes: int = Field(default=262144, ge=1024, le=1048576)
     max_input_bytes: int = Field(default=49152, ge=1024, le=131072)
+    request_timeout_seconds: int = Field(default=300, ge=5, le=3600)
+    max_request_tokens: int = Field(default=120000, ge=1000, le=10000000)
 
     @model_validator(mode="after")
     def validate_paths(self):

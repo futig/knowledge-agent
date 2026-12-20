@@ -1,4 +1,3 @@
-import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -10,7 +9,7 @@ from knowledge_agent.models import AgentError
 from knowledge_agent.service import Service
 from knowledge_agent.telegram_app import TelegramUI
 
-from .conftest import ScriptedModel, finish
+from .conftest import ScriptedModel, finish, run_ui
 
 
 def test_full_restart_preserves_native_interrupt_and_approval(env, native_proposal):
@@ -220,7 +219,7 @@ def test_stale_callback_replans_without_automatic_write(env, native_proposal):
         effective_chat=SimpleNamespace(type="private"),
         callback_query=query,
     )
-    asyncio.run(TelegramUI(service).callback(update, SimpleNamespace()))
+    run_ui(TelegramUI(service), "callback", update, SimpleNamespace())
     assert (vault / "RAG.md").read_text().endswith("Changed in Obsidian\n")
     assert service.store.proposal(native_proposal["id"], 42)["status"] == "stale"
     fresh = service.pending(42)[0]

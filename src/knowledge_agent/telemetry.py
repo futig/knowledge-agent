@@ -159,6 +159,7 @@ class Telemetry:
             "proposal_created",
             "proposal_revised",
             "recovered",
+            "request_aborted",
             "request_error",
             "summary_error",
         }:

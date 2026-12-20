@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import pytest
@@ -120,6 +121,14 @@ def finish(
         "insufficient_evidence": insufficient,
         "clarification": clarification,
     }
+
+
+def run_ui(ui, method: str, *args):
+    async def runner():
+        await getattr(ui, method)(*args)
+        await ui.wait_background()
+
+    asyncio.run(runner())
 
 
 @pytest.fixture

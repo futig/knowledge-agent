@@ -27,13 +27,15 @@ HELP = """Я ищу и сопоставляю заметки в вашей Markd
 /note <путь> — отправить заметку файлом без участия модели.
 /pending — показать ожидающие предложения и полный diff.
 /rollback <ID> — подготовить откат применённой правки.
-/cancel — отменить текущую задачу.
+/cancel — отменить текущую задачу, включая выполняющуюся.
 /retry — продолжить задачу после ошибки.
 /new — очистить историю диалога и checkpoint-и, отменить текущую задачу.
-/status — проверить состояние.
+/status — проверить состояние и прогресс выполняющейся задачи.
 
 Запись происходит только после кнопки «Применить этот diff».
 Проверьте полный файл .diff перед подтверждением.
+Пока задача выполняется, /status показывает прогресс, /cancel останавливает её;
+остальные запросы ждут завершения или отмены.
 Пока diff ожидает решения, текстовая инструкция изменяет именно этот черновик;
 новый запрос можно отправить после подтверждения или /cancel.
 Ссылки note:путь:L1-L5 указывают строки исходной версии заметки.
@@ -64,6 +66,149 @@ class TelegramUI:
     def __init__(self, service: Service):
         self.service = service
         self.owner = service.settings.allowed_user_id
+        self._background: set[asyncio.Task] = set()
+
+    def _require_idle_background(self):
+        if self.service.task_status(self.owner):
+            raise AgentError("Сейчас выполняется задача. /status — прогресс, /cancel — отменить.")
+
+    async def wait_background(self):
+        """Wait for jobs started by this UI (used by tests and graceful shutdown)."""
+        while self._background:
+            await asyncio.gather(*list(self._background))
+
+    async def _edit_status(self, status_message, text: str):
+        with suppress(Exception):
+            await status_message.edit_text(text)
+
+    @staticmethod
+    def _final_status(result: dict) -> str:
+        if result.get("aborted") == "cancelled":
+            return "Отменено."
+        if result.get("aborted"):
+            return "Остановлено по лимиту."
+        if result.get("waiting"):
+            return "Ожидает подтверждения."
+        if result.get("completed"):
+            return "Готово."
+        return "Завершено."
+
+    async def _reply_error(self, message, exc: Exception, on_error):
+        if on_error is not None:
+            await on_error(exc)
+        else:
+            await message.reply_text(str(exc))
+
+    def _schedule_job(
+        self,
+        message,
+        kind: str,
+        target,
+        *,
+        on_success=None,
+        on_error=None,
+    ):
+        """Run a Service method in a worker thread and return from the handler.
+
+        Progress events are relayed from the worker thread into the bot event
+        loop through an asyncio.Queue; the handler itself never waits for the
+        model, so /status and /cancel stay responsive.
+        """
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+        sentinel = object()
+
+        def on_progress(update):
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(queue.put_nowait, update)
+
+        def run(control):
+            try:
+                return target(control)
+            finally:
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(queue.put_nowait, sentinel)
+
+        job = self.service.start_job(self.owner, kind, run, on_progress=on_progress)
+        task = asyncio.create_task(
+            self._watch_job(
+                message,
+                job,
+                queue,
+                sentinel,
+                on_success=on_success,
+                on_error=on_error,
+            )
+        )
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+        return task
+
+    async def _watch_job(
+        self,
+        message,
+        job,
+        queue: asyncio.Queue,
+        sentinel,
+        *,
+        on_success=None,
+        on_error=None,
+    ):
+        status_message = None
+        last_text = None
+        try:
+            while True:
+                update = await queue.get()
+                if update is sentinel:
+                    break
+                text = str(update.get("message") or "").strip()
+                if not text or text == last_text:
+                    continue
+                last_text = text
+                if status_message is None:
+                    with suppress(Exception):
+                        status_message = await message.reply_text(text)
+                else:
+                    await self._edit_status(status_message, text)
+            await asyncio.to_thread(job.done.wait)
+            if status_message is not None:
+                final = (
+                    self._final_status(job.result)
+                    if job.error is None and job.result is not None
+                    else "Остановлено."
+                )
+                await self._edit_status(status_message, final)
+            if job.error is not None:
+                if isinstance(job.error, AgentError):
+                    await self._reply_error(message, job.error, on_error)
+                else:
+                    logging.getLogger(__name__).error(
+                        "Background job failed: %s", type(job.error).__name__
+                    )
+                    await self._reply_error(
+                        message,
+                        AgentError(
+                            "Ошибка обработки. Проверьте /pending: предложение могло сохраниться."
+                        ),
+                        on_error,
+                    )
+                return
+            try:
+                if on_success is not None:
+                    await on_success(job.result)
+                else:
+                    await self.show_result(message, job.result)
+            except AgentError as exc:
+                await self._reply_error(message, exc, on_error)
+            except Exception as exc:
+                logging.getLogger(__name__).error("Result delivery failed: %s", type(exc).__name__)
+                await message.reply_text("Не удалось отправить результат. Проверьте /pending.")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logging.getLogger(__name__).error("Background watcher failed: %s", type(exc).__name__)
+            with suppress(Exception):
+                await message.reply_text("Ошибка фоновой задачи. Проверьте /pending.")
 
     async def guard(self, update: Update) -> bool:
         if authorized(update, self.owner):
@@ -104,22 +249,32 @@ class TelegramUI:
 
     async def revise(self, message, context, item: dict, instruction: str):
         await context.bot.send_chat_action(message.chat_id, ChatAction.TYPING)
-        result = await asyncio.to_thread(self.service.revise, item["id"], self.owner, instruction)
-        if result["old_message_id"] is not None:
-            with suppress(Exception):
-                await context.bot.edit_message_caption(
-                    chat_id=result["old_chat_id"],
-                    message_id=result["old_message_id"],
-                    caption=f"{item['path']}\nID: {item['id']}\nЗаменено новой версией.",
-                )
-            with suppress(Exception):
-                await context.bot.edit_message_reply_markup(
-                    chat_id=result["old_chat_id"],
-                    message_id=result["old_message_id"],
-                    reply_markup=None,
-                )
-        await send_text(message, result["answer"])
-        await self.show_proposal(message, result["proposal"])
+
+        async def on_success(result):
+            if result["old_message_id"] is not None:
+                with suppress(Exception):
+                    await context.bot.edit_message_caption(
+                        chat_id=result["old_chat_id"],
+                        message_id=result["old_message_id"],
+                        caption=f"{item['path']}\nID: {item['id']}\nЗаменено новой версией.",
+                    )
+                with suppress(Exception):
+                    await context.bot.edit_message_reply_markup(
+                        chat_id=result["old_chat_id"],
+                        message_id=result["old_message_id"],
+                        reply_markup=None,
+                    )
+            await send_text(message, result["answer"])
+            await self.show_proposal(message, result["proposal"])
+
+        self._schedule_job(
+            message,
+            "revise",
+            lambda control: self.service.revise(
+                item["id"], self.owner, instruction, control=control
+            ),
+            on_success=on_success,
+        )
 
     async def command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await self.guard(update):
@@ -130,10 +285,24 @@ class TelegramUI:
             if name in {"/start", "/help"}:
                 await send_text(message, HELP)
             elif name == "/status":
-                with self.service.lock:
-                    count = len(self.service.pending(self.owner))
-                await message.reply_text(f"Работаю. Ожидающих предложений: {count}.")
+                active = self.service.task_status(self.owner)
+                if active:
+                    text = (
+                        f"Выполняется задача: {active['message']} "
+                        f"({active['elapsed_seconds']:.1f} с)."
+                    )
+                    text += (
+                        " Отмена запрошена…"
+                        if active["cancel_requested"]
+                        else " /cancel — отменить."
+                    )
+                    await message.reply_text(text)
+                else:
+                    with self.service.lock:
+                        count = len(self.service.pending(self.owner))
+                    await message.reply_text(f"Работаю. Ожидающих предложений: {count}.")
             elif name == "/pending":
+                self._require_idle_background()
                 with self.service.lock:
                     items = self.service.pending(self.owner)
                 if not items:
@@ -141,15 +310,23 @@ class TelegramUI:
                 for item in items:
                     await self.show_proposal(message, item)
             elif name == "/cancel":
-                await asyncio.to_thread(self.service.cancel, self.owner)
-                await message.reply_text(
-                    "Текущая задача отменена. Уже применённые правки сохранены."
-                )
+                running = await asyncio.to_thread(self.service.cancel, self.owner)
+                if running:
+                    await message.reply_text("Отмена запрошена…")
+                else:
+                    await message.reply_text(
+                        "Текущая задача отменена. Уже применённые правки сохранены."
+                    )
             elif name == "/retry":
-                result = await asyncio.to_thread(self.service.retry, self.owner)
-                await self.show_result(message, result)
+                self._require_idle_background()
+                self._schedule_job(
+                    message,
+                    "retry",
+                    lambda control: self.service.retry(self.owner, control=control),
+                )
             elif name == "/new":
-                self.service.forget(self.owner)
+                self._require_idle_background()
+                await asyncio.to_thread(self.service.forget, self.owner)
                 await message.reply_text(
                     "История диалога и checkpoint-и очищены, ожидающие предложения отменены. "
                     "Файлы и журнал применённых правок сохранены."
@@ -157,6 +334,7 @@ class TelegramUI:
             elif name == "/rollback":
                 if len(context.args) != 1:
                     raise AgentError("Используйте /rollback <ID применённой правки>.")
+                self._require_idle_background()
                 with self.service.lock:
                     self.service.ensure_idle(self.owner)
                 result = await asyncio.to_thread(self.service.rollback, context.args[0], self.owner)
@@ -164,6 +342,7 @@ class TelegramUI:
             elif name == "/source":
                 if len(context.args) != 1:
                     raise AgentError("Используйте /source <ID материала>.")
+                self._require_idle_background()
                 mid = context.args[0].removeprefix("material:")
                 with self.service.lock:
                     material = self.service.store.material(mid, self.owner)
@@ -173,6 +352,7 @@ class TelegramUI:
             elif name == "/notes":
                 if len(context.args) > 1:
                     raise AgentError("Используйте /notes [папка].")
+                self._require_idle_background()
                 prefix = context.args[0] if context.args else ""
                 with self.service.lock:
                     paths = self.service.vault.list_paths(prefix)
@@ -190,6 +370,7 @@ class TelegramUI:
             elif name == "/note":
                 if len(context.args) != 1:
                     raise AgentError("Используйте /note <путь к .md>.")
+                self._require_idle_background()
                 path = context.args[0].removeprefix("note:")
                 with self.service.lock:
                     raw = self.service.vault.read(path)
@@ -201,14 +382,18 @@ class TelegramUI:
                     caption=f"{path}\n{len(body.splitlines())} строк\nИсходный файл без изменений.",
                 )
             elif name == "/ingest":
+                self._require_idle_background()
                 body = message.text.partition(" ")[2].strip()
                 if not body:
                     raise AgentError("Используйте /ingest <текст конспекта> или отправьте файл.")
                 await context.bot.send_chat_action(message.chat_id, ChatAction.TYPING)
-                result = await asyncio.to_thread(
-                    self.service.ask, self.owner, INGEST_TASK, body, "pasted-text"
+                self._schedule_job(
+                    message,
+                    "ask",
+                    lambda control: self.service.ask(
+                        self.owner, INGEST_TASK, body, "pasted-text", control=control
+                    ),
                 )
-                await self.show_result(message, result)
         except AgentError as exc:
             await message.reply_text(str(exc))
 
@@ -217,6 +402,7 @@ class TelegramUI:
             return
         message = update.effective_message
         try:
+            self._require_idle_background()
             pending = await asyncio.to_thread(self.service.pending, self.owner)
             if pending:
                 if message.document:
@@ -258,8 +444,11 @@ class TelegramUI:
             else:
                 text = message.text or ""
             await context.bot.send_chat_action(message.chat_id, ChatAction.TYPING)
-            result = await asyncio.to_thread(self.service.ask, self.owner, text, body, name)
-            await self.show_result(message, result)
+            self._schedule_job(
+                message,
+                "ask",
+                lambda control: self.service.ask(self.owner, text, body, name, control=control),
+            )
         except AgentError as exc:
             await message.reply_text(str(exc))
 
@@ -267,19 +456,20 @@ class TelegramUI:
         if not await self.guard(update):
             return
         query = update.callback_query
+        if self.service.task_status(self.owner):
+            await query.answer(
+                "Задача уже выполняется. Дождитесь завершения или /cancel.",
+                show_alert=True,
+            )
+            return
         await query.answer()
         action, _, pid = (query.data or "").partition(":")
         if not query.message or not hasattr(query.message, "reply_text"):
             return
-        try:
-            result = await asyncio.to_thread(
-                self.service.decide,
-                pid,
-                self.owner,
-                query.message.chat_id,
-                query.message.message_id,
-                action == "yes",
-            )
+        message = query.message
+        chat_id, message_id = message.chat_id, message.message_id
+
+        async def on_success(result):
             with suppress(Exception):
                 await query.edit_message_reply_markup(reply_markup=None)
             outcome = next(
@@ -307,18 +497,37 @@ class TelegramUI:
                 and outcome["status"] in {"applied", "rejected", "rolled_back"}
                 and not outcome.get("error")
             )
-            await self.show_result(query.message, result, announce=not quiet)
+            await self.show_result(message, result, announce=not quiet)
             for outcome in result["outcomes"]:
                 if (
                     outcome["id"] == pid
                     and outcome["status"] == "applied"
                     and outcome.get("kind") == "edit"
                 ):
-                    await query.message.reply_text(f"Откат: /rollback {pid}")
-        except AgentError as exc:
-            await query.message.reply_text(str(exc))
+                    await message.reply_text(f"Откат: /rollback {pid}")
+
+        async def on_error(exc):
+            await message.reply_text(str(exc))
             with suppress(Exception):
                 await query.edit_message_reply_markup(reply_markup=None)
+
+        try:
+            self._schedule_job(
+                message,
+                "decide",
+                lambda control: self.service.decide(
+                    pid,
+                    self.owner,
+                    chat_id,
+                    message_id,
+                    action == "yes",
+                    control=control,
+                ),
+                on_success=on_success,
+                on_error=on_error,
+            )
+        except AgentError as exc:
+            await on_error(exc)
 
     async def error(self, update: object, context: ContextTypes.DEFAULT_TYPE):
         # Never log exception strings: Telegram transport errors may contain a token URL.

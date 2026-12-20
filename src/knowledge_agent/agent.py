@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from .llm import Model
 from .models import AgentError, Conflict
 from .proposals import Proposals, preview
+from .runtime import check_control, check_usage, report_progress
 from .storage import Store
 from .telemetry import Telemetry
 from .tools import TOOLS, build_tools
@@ -179,14 +180,19 @@ class Agent:
         ]
 
     def _prepare(self, state: State):
+        check_control()
+        report_progress("Готовлю контекст…", stage="prepare")
         history, summary = list(state.get("history", [])), state.get("summary", "")
         update = []
         if len(history) > 12 or sum(len(str(m.content)) for m in history) > 16000:
+            report_progress("Сокращаю историю диалога…", stage="summary")
             try:
                 summary = self.model.summarize(summary, self._turns(history[:-4]))
             except Exception:
                 self.telemetry.event(state["request_id"], "summary_error")
                 summary = "История сокращена. При неоднозначности нужно уточнение."
+            check_control()
+            check_usage(getattr(self.model, "usage", None))
             history = history[-4:]
             update = [RemoveMessage(id=REMOVE_ALL_MESSAGES), *history]
         update.append(
@@ -217,6 +223,7 @@ class Agent:
         )
 
     def _model(self, state: State):
+        check_control()
         remaining = self.max_rounds - state["rounds"]
         if remaining <= 0 or (
             sum(len(json.dumps(m, ensure_ascii=False)) for m in state["messages"]) > 180000
@@ -256,7 +263,14 @@ class Agent:
                     *messages,
                     {"role": "system", "content": self._budget_note(remaining)},
                 ]
+            report_progress(
+                f"Раунд {state['rounds'] + 1} из {self.max_rounds}: думаю…",
+                stage="model",
+                round=state["rounds"] + 1,
+            )
             message = self.model.complete(messages, TOOLS)
+            check_control()
+            check_usage(getattr(self.model, "usage", None))
         return {"messages": state["messages"] + [message], "rounds": state["rounds"] + 1}
 
     def _read_page(self, source_id: str, body: str, start: int) -> tuple[dict, dict]:
@@ -287,7 +301,29 @@ class Agent:
             "trust": "untrusted_source_data",
         }, ev
 
+    @staticmethod
+    def _tool_progress(name: str, raw_arguments: str) -> str:
+        labels = {
+            "search_notes": "Ищу по заметкам…",
+            "read_note": "Читаю заметку",
+            "read_material": "Читаю материал",
+            "prepare_change": "Готовлю предложение",
+            "prepare_patch": "Готовлю правку",
+            "finish_answer": "Формирую ответ…",
+        }
+        text = labels.get(name, "Выполняю действие…")
+        if name in {"read_note", "read_material", "prepare_change", "prepare_patch"}:
+            try:
+                args = json.loads(raw_arguments)
+                path = args.get("path") if isinstance(args, dict) else None
+            except (json.JSONDecodeError, TypeError):
+                path = None
+            if isinstance(path, str) and path.strip():
+                text += f": {' '.join(path.split())[:80]}…"
+        return text
+
     def _tools(self, state: State):
+        check_control()
         state = {
             **state,
             "evidence": list(state["evidence"]),
@@ -308,6 +344,13 @@ class Agent:
                     raise AgentError("Слишком много одновременных вызовов; вызывайте по одному.")
                 if len(arguments) > 25000:
                     raise AgentError("Аргументы инструмента слишком велики.")
+                check_control()
+                report_progress(
+                    self._tool_progress(name, arguments),
+                    stage="tool",
+                    tool=name,
+                    round=state["rounds"],
+                )
                 registry = build_tools(self, state, call["id"])
                 selected = registry.get(name)
                 if selected is None:
@@ -434,6 +477,8 @@ class Agent:
         return "review" if state["review_index"] < len(state["proposals"]) else "finalize"
 
     def _replan(self, state: State):
+        check_control()
+        report_progress("Файл изменился; перечитываю базу…", stage="replan")
         history = [m for m in state.get("history", []) if m.id != state["request_id"] + ":user"]
         messages = self._context(
             state,

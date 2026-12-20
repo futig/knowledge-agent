@@ -3,6 +3,7 @@ from typing import Protocol
 from openai import OpenAI
 
 from .config import Settings
+from .runtime import TaskAborted, current_control
 from .telemetry import Telemetry
 
 
@@ -48,17 +49,29 @@ class APIModel:
         }
 
     def _create(self, name: str, **kwargs):
+        control = current_control()
+        if control is not None:
+            control.check()
+            remaining = control.remaining_seconds()
+            if remaining is not None:
+                if remaining <= 0:
+                    raise TaskAborted("timeout")
+                kwargs.setdefault("timeout", max(0.1, min(45.0, remaining)))
         with self.telemetry.observe(
             name, kind="generation", model=self.model, input=kwargs["messages"]
         ) as span:
             self.usage["api_calls"] += 1
             response = self.client.chat.completions.create(model=self.model, **kwargs)
+            if control is not None:
+                control.check()
             usage = response.usage
             if usage is None:
                 self.usage["usage_missing_calls"] += 1
             else:
                 self.usage["input_tokens"] += usage.prompt_tokens
                 self.usage["output_tokens"] += usage.completion_tokens
+                if control is not None:
+                    control.check_usage(self.usage)
                 span.update(
                     usage_details={"input": usage.prompt_tokens, "output": usage.completion_tokens}
                 )

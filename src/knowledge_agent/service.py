@@ -7,7 +7,8 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
 
 from filelock import FileLock, Timeout
 from langchain_core.messages import AIMessage, HumanMessage
@@ -17,11 +18,25 @@ from .config import Settings
 from .llm import APIModel, Model
 from .models import AgentError
 from .proposals import Proposals
+from .runtime import TaskAborted, TaskControl, check_usage, report_progress, use_control
 from .storage import Store
 from .telemetry import Telemetry
 from .vault import Vault, digest
 
 LOG = logging.getLogger(__name__)
+
+
+@dataclass
+class BackgroundJob:
+    owner: int
+    kind: str
+    control: TaskControl
+    started: float
+    request_id: str | None = None
+    progress: str = ""
+    done: threading.Event = field(default_factory=threading.Event)
+    result: dict | None = None
+    error: BaseException | None = None
 
 
 def _clean_revision(text: str) -> str:
@@ -44,6 +59,8 @@ class Service:
         except Timeout as exc:
             raise AgentError("Уже запущен процесс с этим STATE_DIR.") from exc
         self.lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self._active: dict[int, BackgroundJob] = {}
         try:
             self.store = Store(settings.state_dir / "state.sqlite3")
             self.checkpoints = sqlite3.connect(
@@ -80,6 +97,144 @@ class Service:
                     value.close()
         finally:
             self.process_lock.release()
+
+    def _new_control(self, on_progress=None) -> TaskControl:
+        return TaskControl(
+            timeout_seconds=self.settings.request_timeout_seconds,
+            max_tokens=self.settings.max_request_tokens,
+            on_progress=on_progress,
+        )
+
+    @contextmanager
+    def _execution_scope(self, owner: int, rid: str, control: TaskControl | None):
+        if control is None:
+            control = self._new_control()
+        else:
+            with self._state_lock:
+                job = self._active.get(owner)
+                if job is not None and job.control is control:
+                    job.request_id = rid
+        with use_control(control):
+            yield control
+
+    def start_job(self, owner: int, kind: str, target, *, on_progress=None) -> BackgroundJob:
+        """Run a blocking Service operation in a daemon thread.
+
+        ``target(control)`` must pass ``control`` to a Service method so it can
+        observe cancellation, deadline and token budget. Only one job per owner
+        may run at a time.
+        """
+        with self._state_lock:
+            if owner in self._active:
+                raise AgentError("Задача уже выполняется. /status — прогресс, /cancel — отменить.")
+            holder: dict = {}
+
+            def progress(update):
+                job = holder.get("job")
+                if job is not None:
+                    job.progress = str(update.get("message") or "")
+                if on_progress is not None:
+                    with suppress(Exception):
+                        on_progress(update)
+
+            control = self._new_control(on_progress=progress)
+            job = BackgroundJob(owner=owner, kind=kind, control=control, started=time.monotonic())
+            holder["job"] = job
+            self._active[owner] = job
+
+        def run():
+            try:
+                job.result = target(control)
+            except BaseException as exc:
+                job.error = exc
+            finally:
+                job.done.set()
+                with self._state_lock:
+                    if self._active.get(owner) is job:
+                        del self._active[owner]
+
+        thread = threading.Thread(target=run, name=f"knowledge-agent-{kind}", daemon=True)
+        thread.start()
+        return job
+
+    def task_status(self, owner: int) -> dict | None:
+        with self._state_lock:
+            job = self._active.get(owner)
+            if job is None:
+                return None
+            return {
+                "kind": job.kind,
+                "request_id": job.request_id,
+                "message": job.progress or "выполняется",
+                "elapsed_seconds": max(0.0, time.monotonic() - job.started),
+                "cancel_requested": job.control.cancel_requested,
+            }
+
+    def _aborted_answer(self, reason: str) -> str:
+        if reason == "cancelled":
+            return "Задача отменена пользователем. Уже применённые правки сохранены."
+        if reason == "timeout":
+            return (
+                f"Задача остановлена: превышен лимит времени "
+                f"({self.settings.request_timeout_seconds} с). Отправьте запрос заново."
+            )
+        if reason == "token_budget":
+            return (
+                f"Задача остановлена: превышен лимит токенов "
+                f"({self.settings.max_request_tokens}). Отправьте запрос заново."
+            )
+        return "Задача остановлена."
+
+    def _aborted_revision_error(self, reason: str) -> str:
+        if reason == "cancelled":
+            return "Обновление черновика отменено."
+        if reason == "timeout":
+            return "Обновление черновика остановлено: превышен лимит времени."
+        if reason == "token_budget":
+            return "Обновление черновика остановлено: превышен лимит токенов."
+        return "Обновление черновика остановлено."
+
+    def _finalize_aborted(self, owner: int, rid: str, reason: str) -> None:
+        answer = self._aborted_answer(reason)
+        config = self.agent.config(self._thread(owner))
+        snapshot = self.agent.graph.get_state(config)
+        state = snapshot.values or {}
+        staged = list(state.get("proposals", []))
+        for pid in staged:
+            try:
+                item = self.store.proposal(pid, owner)
+            except AgentError:
+                continue
+            if item["status"] in {"draft", "pending"}:
+                self.telemetry.event(
+                    rid, "confirmation", proposal_id=pid, approve=False, cancelled=True
+                )
+                self.store.status(pid, "rejected")
+        for item in self.store.pending(owner):
+            self.store.status(item["id"], "rejected")
+        history = list(state.get("history", []))
+        new_messages = []
+        if state.get("input") and not any(getattr(m, "id", None) == rid + ":user" for m in history):
+            new_messages.append(
+                HumanMessage(
+                    content=state["input"][:4000],
+                    id=rid + ":user",
+                    additional_kwargs={"material": state.get("material")},
+                )
+            )
+        new_messages.append(AIMessage(content=answer, id=rid + ":assistant"))
+        self.agent.graph.update_state(
+            config,
+            {
+                "completed": True,
+                "proposals": [],
+                "answer": answer,
+                "needs_replan": False,
+                "review_again": False,
+                "history": new_messages,
+            },
+            as_node="finalize",
+        )
 
     def _thread(self, owner: int) -> str:
         thread_id = self.store.session(owner)
@@ -130,10 +285,19 @@ class Service:
                 raise AgentError("Предложение не является текущим шагом подтверждения.")
             self.store.bind_preview(pid, owner, chat, message)
 
-    def _execute(self, owner: int, rid: str, operation, *, resume=False):
+    def _execute(
+        self,
+        owner: int,
+        rid: str,
+        operation,
+        *,
+        resume=False,
+        control: TaskControl | None = None,
+    ):
         started = time.perf_counter()
         if hasattr(self.model, "reset_usage"):
             self.model.reset_usage()
+        aborted_reason = None
         with self.telemetry.observe(
             "agent.resume" if resume else "agent.request",
             kind="agent",
@@ -142,7 +306,17 @@ class Service:
         ) as span:
             callbacks = self.telemetry.callbacks(trace_id=rid, parent_span_id=span.span_id)
             try:
-                operation(callbacks)
+                with self._execution_scope(owner, rid, control) as active_control:
+                    active_control.check()
+                    operation(callbacks)
+                    if not resume:
+                        # A cancel that arrived while the graph paused on review
+                        # must not leave an active pending diff behind.
+                        active_control.check()
+            except TaskAborted as exc:
+                aborted_reason = exc.reason
+                self.telemetry.event(rid, "request_aborted", error_type=aborted_reason)
+                self._finalize_aborted(owner, rid, aborted_reason)
             except Exception as exc:
                 self.telemetry.event(rid, "request_error", error_type=type(exc).__name__)
                 raise AgentError(
@@ -179,6 +353,8 @@ class Service:
                     }
                 ),
             }
+            if aborted_reason is not None:
+                result["aborted"] = aborted_reason
             span.update(output=result["answer"], metadata=metrics)
             return result
 
@@ -189,6 +365,8 @@ class Service:
         material_body: str | None = None,
         material_name: str = "text",
         material_id: str | None = None,
+        *,
+        control: TaskControl | None = None,
     ) -> dict:
         with self.lock:
             self.ensure_idle(owner)
@@ -219,9 +397,17 @@ class Service:
                 lambda callbacks: self.agent.run(
                     owner, rid, text, thread_id, metadata, callbacks=callbacks
                 ),
+                control=control,
             )
 
-    def revise(self, pid: str, owner: int, instruction: str) -> dict:
+    def revise(
+        self,
+        pid: str,
+        owner: int,
+        instruction: str,
+        *,
+        control: TaskControl | None = None,
+    ) -> dict:
         """Rewrite the pending diff itself, without touching the vault.
 
         The proposal ID stays stable: the graph is paused in ``review`` and will
@@ -247,32 +433,47 @@ class Service:
             old_chat, old_message = item["chat_id"], item["message_id"]
             # Old buttons must not confirm a draft that is being replaced.
             self.store.unbind_preview(pid)
+            if hasattr(self.model, "reset_usage"):
+                self.model.reset_usage()
             try:
-                with self.telemetry.observe(
-                    "agent.revision",
-                    kind="agent",
-                    trace_id=item["request_id"],
-                    metadata={"request_id": item["request_id"], "proposal_id": pid},
-                ) as span:
-                    try:
-                        raw = self.model.revise(item["after_text"], instruction, item["path"])
-                    except Exception as exc:
-                        self.telemetry.event(
-                            item["request_id"],
-                            "request_error",
-                            error_type=type(exc).__name__,
-                        )
-                        raise AgentError(
-                            "Не удалось обновить черновик. Попробуйте ещё раз."
-                        ) from exc
-                    revised = _clean_revision(raw)
-                    if (
-                        "Источники дополнения:" in item["after_text"]
-                        and "Источники дополнения:" not in revised
-                    ):
-                        raise AgentError("Ревизия потеряла блок источников; попробуйте ещё раз.")
-                    updated = self.proposals.revise(pid, owner, revised)
-                    span.update(output=updated["after_text"], metadata={"proposal_id": pid})
+                with self._execution_scope(owner, item["request_id"], control) as active_control:
+                    active_control.check()
+                    report_progress("Обновляю черновик…", stage="revise")
+                    with self.telemetry.observe(
+                        "agent.revision",
+                        kind="agent",
+                        trace_id=item["request_id"],
+                        metadata={"request_id": item["request_id"], "proposal_id": pid},
+                    ) as span:
+                        try:
+                            raw = self.model.revise(item["after_text"], instruction, item["path"])
+                        except Exception as exc:
+                            self.telemetry.event(
+                                item["request_id"],
+                                "request_error",
+                                error_type=type(exc).__name__,
+                            )
+                            raise AgentError(
+                                "Не удалось обновить черновик. Попробуйте ещё раз."
+                            ) from exc
+                        active_control.check()
+                        check_usage(getattr(self.model, "usage", None))
+                        revised = _clean_revision(raw)
+                        if (
+                            "Источники дополнения:" in item["after_text"]
+                            and "Источники дополнения:" not in revised
+                        ):
+                            raise AgentError(
+                                "Ревизия потеряла блок источников; попробуйте ещё раз."
+                            )
+                        updated = self.proposals.revise(pid, owner, revised)
+                        span.update(output=updated["after_text"], metadata={"proposal_id": pid})
+            except TaskAborted as exc:
+                self.telemetry.event(item["request_id"], "request_aborted", error_type=exc.reason)
+                with suppress(Exception):
+                    if old_chat is not None and old_message is not None:
+                        self.store.bind_preview(pid, owner, old_chat, old_message)
+                raise AgentError(self._aborted_revision_error(exc.reason)) from exc
             except BaseException:
                 with suppress(Exception):
                     if old_chat is not None and old_message is not None:
@@ -286,7 +487,16 @@ class Service:
                 "old_message_id": old_message,
             }
 
-    def decide(self, pid: str, owner: int, chat: int, message: int, approve: bool) -> dict:
+    def decide(
+        self,
+        pid: str,
+        owner: int,
+        chat: int,
+        message: int,
+        approve: bool,
+        *,
+        control: TaskControl | None = None,
+    ) -> dict:
         with self.lock:
             items = self.pending(owner)
             if not items or items[0]["id"] != pid:
@@ -308,9 +518,10 @@ class Service:
                 rid,
                 lambda callbacks: self.agent.resume(self._thread(owner), decision, callbacks),
                 resume=True,
+                control=control,
             )
 
-    def retry(self, owner: int) -> dict:
+    def retry(self, owner: int, *, control: TaskControl | None = None) -> dict:
         with self.lock:
             snapshot = self.snapshot(owner)
             if not snapshot.next:
@@ -324,9 +535,10 @@ class Service:
                 rid,
                 lambda callbacks: self.agent.resume(self._thread(owner), callbacks=callbacks),
                 resume=True,
+                control=control,
             )
 
-    def rollback(self, pid: str, owner: int) -> dict:
+    def rollback(self, pid: str, owner: int, *, control: TaskControl | None = None) -> dict:
         with self.lock:
             self.ensure_idle(owner)
             rid = uuid.uuid4().hex
@@ -342,9 +554,15 @@ class Service:
                     proposal_id=item["id"],
                     callbacks=callbacks,
                 ),
+                control=control,
             )
 
-    def cancel(self, owner: int):
+    def cancel(self, owner: int) -> bool:
+        with self._state_lock:
+            job = self._active.get(owner)
+        if job is not None:
+            job.control.cancel("cancelled")
+            return True
         with self.lock:
             # A failed apply can leave a durable "applying" row. Reconcile it
             # against the file before clearing the graph state.
@@ -381,6 +599,7 @@ class Service:
                     },
                     as_node="finalize",
                 )
+        return False
 
     def _agent_threads(self, owner: int) -> set[str]:
         prefix = f"telegram:{owner}:"

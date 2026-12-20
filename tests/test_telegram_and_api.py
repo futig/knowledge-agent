@@ -11,7 +11,7 @@ from knowledge_agent.llm import APIModel
 from knowledge_agent.models import AgentError
 from knowledge_agent.telegram_app import TelegramUI, authorized, build_application
 
-from .conftest import finish
+from .conftest import finish, run_ui
 
 
 def update(owner=42, chat_type="private", **message_fields):
@@ -62,7 +62,7 @@ def test_valid_utf8_upload_enters_real_graph(env):
     )
     event = update(document=document, caption="Сравни с базой")
     context = SimpleNamespace(bot=SimpleNamespace(send_chat_action=AsyncMock()))
-    asyncio.run(TelegramUI(service).message(event, context))
+    run_ui(TelegramUI(service), "message", event, context)
     row = service.store.db.execute("SELECT * FROM materials").fetchone()
     assert row["name"] == "lecture.md" and row["body"] == "Конспект"
     assert event.effective_message.reply_text.await_count >= 1
@@ -113,7 +113,7 @@ def test_text_while_pending_revises_current_diff(env, native_proposal):
         edit_message_caption=AsyncMock(),
         edit_message_reply_markup=AsyncMock(),
     )
-    asyncio.run(TelegramUI(service).message(event, SimpleNamespace(bot=bot)))
+    run_ui(TelegramUI(service), "message", event, SimpleNamespace(bot=bot))
     assert model.revisions[-1]["instruction"] == "Сократи"
     bot.edit_message_caption.assert_awaited_once()
     assert bot.edit_message_caption.await_args.kwargs["message_id"] == 10
@@ -161,7 +161,7 @@ def test_applied_callback_does_not_repeat_status(env, native_proposal):
         effective_chat=SimpleNamespace(type="private"),
         callback_query=query,
     )
-    asyncio.run(TelegramUI(service).callback(event, SimpleNamespace()))
+    run_ui(TelegramUI(service), "callback", event, SimpleNamespace())
     texts = [call.args[0] for call in message.reply_text.await_args_list]
     assert not any(text.startswith("Готово.") for text in texts)
     assert not any("Obsidian:" in text for text in texts)
@@ -201,7 +201,7 @@ def test_rollback_callback_does_not_suggest_another_rollback(env, native_proposa
         effective_chat=SimpleNamespace(type="private"),
         callback_query=query,
     )
-    asyncio.run(TelegramUI(service).callback(update, SimpleNamespace()))
+    run_ui(TelegramUI(service), "callback", update, SimpleNamespace())
     texts = [call.args[0] for call in message.reply_text.await_args_list]
     assert not any(text.startswith("Откат:") for text in texts)
     assert service.store.proposal(undo["id"], 42)["status"] == "applied"
