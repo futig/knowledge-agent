@@ -10,6 +10,98 @@ from .models import AgentError
 
 MAX_PREFERENCES = 30
 MAX_PREFERENCE_CHARS = 500
+LATEST_SCHEMA_VERSION = 7
+
+
+def _create_proposals_and_materials(db: sqlite3.Connection) -> None:
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS proposals (
+          id TEXT PRIMARY KEY, owner INTEGER NOT NULL, request_id TEXT NOT NULL,
+          path TEXT NOT NULL, before_text TEXT, after_text TEXT,
+          base_hash TEXT, after_hash TEXT, rationale TEXT NOT NULL,
+          citations TEXT NOT NULL, created REAL NOT NULL, expires REAL NOT NULL,
+          status TEXT NOT NULL DEFAULT 'draft', chat_id INTEGER, message_id INTEGER,
+          kind TEXT NOT NULL DEFAULT 'edit', parent_id TEXT
+        )
+        """
+    )
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS materials (
+          id TEXT PRIMARY KEY, owner INTEGER NOT NULL, name TEXT NOT NULL,
+          body TEXT NOT NULL, created REAL NOT NULL
+        )
+        """
+    )
+
+
+def _create_sessions(db: sqlite3.Connection) -> None:
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sessions (
+          owner INTEGER PRIMARY KEY, thread_id TEXT NOT NULL UNIQUE
+        )
+        """
+    )
+
+
+def _create_renames(db: sqlite3.Connection) -> None:
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS renames (
+          proposal_id TEXT PRIMARY KEY, owner INTEGER NOT NULL, package TEXT NOT NULL
+        )
+        """
+    )
+
+
+def _create_preferences(db: sqlite3.Connection) -> None:
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS preferences (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL,
+          text TEXT NOT NULL, created REAL NOT NULL
+        )
+        """
+    )
+
+
+def _create_memory_proposals(db: sqlite3.Connection) -> None:
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS memory_proposals (
+          id TEXT PRIMARY KEY, owner INTEGER NOT NULL, request_id TEXT NOT NULL,
+          text TEXT NOT NULL, rationale TEXT NOT NULL, action TEXT NOT NULL DEFAULT 'add',
+          preference_id INTEGER, status TEXT NOT NULL DEFAULT 'pending',
+          created REAL NOT NULL, chat_id INTEGER, message_id INTEGER
+        )
+        """
+    )
+
+
+def _ensure_memory_columns(db: sqlite3.Connection) -> None:
+    columns = {row[1] for row in db.execute("PRAGMA table_info(memory_proposals)").fetchall()}
+    if "action" not in columns:
+        db.execute("ALTER TABLE memory_proposals ADD COLUMN action TEXT NOT NULL DEFAULT 'add'")
+    if "preference_id" not in columns:
+        db.execute("ALTER TABLE memory_proposals ADD COLUMN preference_id INTEGER")
+
+
+def _drop_removed_tables(db: sqlite3.Connection) -> None:
+    db.execute("DROP TABLE IF EXISTS feedback")
+    db.execute("DROP TABLE IF EXISTS dialogue_log")
+
+
+MIGRATIONS = (
+    (1, _create_proposals_and_materials),
+    (2, _create_sessions),
+    (3, _create_renames),
+    (4, _create_preferences),
+    (5, _create_memory_proposals),
+    (6, _ensure_memory_columns),
+    (7, _drop_removed_tables),
+)
 
 
 class Store:
@@ -19,48 +111,21 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("PRAGMA busy_timeout=5000")
-        self.db.executescript("""
-        CREATE TABLE IF NOT EXISTS proposals (
-          id TEXT PRIMARY KEY, owner INTEGER NOT NULL, request_id TEXT NOT NULL,
-          path TEXT NOT NULL, before_text TEXT, after_text TEXT,
-          base_hash TEXT, after_hash TEXT, rationale TEXT NOT NULL,
-          citations TEXT NOT NULL, created REAL NOT NULL, expires REAL NOT NULL,
-          status TEXT NOT NULL DEFAULT 'draft', chat_id INTEGER, message_id INTEGER,
-          kind TEXT NOT NULL DEFAULT 'edit', parent_id TEXT
-        );
-        CREATE TABLE IF NOT EXISTS materials (
-          id TEXT PRIMARY KEY, owner INTEGER NOT NULL, name TEXT NOT NULL,
-          body TEXT NOT NULL, created REAL NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS sessions (
-          owner INTEGER PRIMARY KEY, thread_id TEXT NOT NULL UNIQUE
-        );
-        CREATE TABLE IF NOT EXISTS renames (
-          proposal_id TEXT PRIMARY KEY, owner INTEGER NOT NULL, package TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS preferences (
-          id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL,
-          text TEXT NOT NULL, created REAL NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS memory_proposals (
-          id TEXT PRIMARY KEY, owner INTEGER NOT NULL, request_id TEXT NOT NULL,
-          text TEXT NOT NULL, rationale TEXT NOT NULL, action TEXT NOT NULL DEFAULT 'add',
-          preference_id INTEGER, status TEXT NOT NULL DEFAULT 'pending',
-          created REAL NOT NULL, chat_id INTEGER, message_id INTEGER
-        );
-        PRAGMA user_version=6;
-        """)
-        columns = {
-            row[1] for row in self.db.execute("PRAGMA table_info(memory_proposals)").fetchall()
-        }
-        if "action" not in columns:
+        self._migrate()
+
+    def _migrate(self) -> None:
+        version = int(self.db.execute("PRAGMA user_version").fetchone()[0])
+        if version > LATEST_SCHEMA_VERSION:
+            raise AgentError(
+                "База состояния создана более новой версией приложения; обновите приложение."
+            )
+        for target, migration in MIGRATIONS:
+            if version >= target:
+                continue
             with self.db:
-                self.db.execute(
-                    "ALTER TABLE memory_proposals ADD COLUMN action TEXT NOT NULL DEFAULT 'add'"
-                )
-        if "preference_id" not in columns:
-            with self.db:
-                self.db.execute("ALTER TABLE memory_proposals ADD COLUMN preference_id INTEGER")
+                migration(self.db)
+                self.db.execute(f"PRAGMA user_version={target}")
+            version = target
 
     def close(self):
         self.db.close()
@@ -271,3 +336,30 @@ class Store:
         if row is None:
             raise AgentError("Материал не найден.")
         return dict(row)
+
+    def cleanup(self, retention_days: int) -> dict:
+        cutoff = time.time() - retention_days * 86400
+        terminal = ("applied", "rejected", "expired", "stale", "failed", "rolled_back")
+        placeholders = ",".join("?" for _ in terminal)
+        with self.db:
+            materials = self.db.execute(
+                "DELETE FROM materials WHERE created < ?", (cutoff,)
+            ).rowcount
+            proposals = self.db.execute(
+                f"DELETE FROM proposals WHERE created < ? AND status IN ({placeholders})",
+                (cutoff, *terminal),
+            ).rowcount
+            renames = self.db.execute(
+                "DELETE FROM renames WHERE proposal_id NOT IN (SELECT id FROM proposals)"
+            ).rowcount
+            memory = self.db.execute(
+                "DELETE FROM memory_proposals WHERE created < ? "
+                "AND status IN ('applied', 'rejected', 'failed')",
+                (cutoff,),
+            ).rowcount
+        return {
+            "materials": materials,
+            "proposals": proposals,
+            "renames": renames,
+            "memory_proposals": memory,
+        }

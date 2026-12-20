@@ -14,6 +14,7 @@ from telegram.ext import (
     filters,
 )
 
+from .logs import log_event
 from .models import AgentError
 from .proposals import preview
 from .service import Service
@@ -330,22 +331,29 @@ class TelegramUI:
             if name in {"/start", "/help"}:
                 await send_text(message, HELP)
             elif name == "/status":
-                active = self.service.task_status(self.owner)
+                info = await asyncio.to_thread(self.service.status, self.owner)
+                lines = [
+                    f"Версия {info['version']}, uptime {info['uptime_seconds']:.0f} с, "
+                    f"модель {info['model']}."
+                ]
+                active = info.get("active_task")
                 if active:
-                    text = (
+                    lines.append(
                         f"Выполняется задача: {active['message']} "
                         f"({active['elapsed_seconds']:.1f} с)."
                     )
-                    text += (
-                        " Отмена запрошена…"
-                        if active["cancel_requested"]
-                        else " /cancel — отменить."
+                    lines.append(
+                        "Отмена запрошена…" if active["cancel_requested"] else "/cancel — отменить."
                     )
-                    await message.reply_text(text)
                 else:
-                    with self.service.lock:
-                        count = len(self.service.pending(self.owner))
-                    await message.reply_text(f"Работаю. Ожидающих предложений: {count}.")
+                    db = "ok" if info["database_ok"] else "недоступна"
+                    lines.append(f"Состояние: ожидание. БД: {db}.")
+                    lines.append(
+                        f"Предложений diff: {info['pending_proposals']}, "
+                        f"памяти: {info['pending_memory']}, "
+                        f"предпочтений: {info['preferences']}."
+                    )
+                await send_text(message, "\n".join(lines))
             elif name == "/pending":
                 self._require_idle_background()
                 with self.service.lock:
@@ -732,8 +740,10 @@ class TelegramUI:
 
     async def error(self, update: object, context: ContextTypes.DEFAULT_TYPE):
         # Never log exception strings: Telegram transport errors may contain a token URL.
-        logging.getLogger(__name__).error(
-            "Telegram handler error: %s", type(context.error).__name__
+        log_event(
+            logging.getLogger(__name__),
+            "telegram_error",
+            error_type=type(context.error).__name__,
         )
         if (
             isinstance(update, Update)

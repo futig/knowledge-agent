@@ -2,7 +2,9 @@ import argparse
 import logging
 import os
 
+from . import __version__
 from .config import Settings
+from .logs import configure_logging
 from .models import AgentError
 from .service import Service
 
@@ -17,8 +19,14 @@ def main():
     try:
         settings = Settings()
         settings.require_credentials(telegram=True)
+        configure_logging(settings.log_level)
+        logging.getLogger("httpx").setLevel(logging.ERROR)
+        logging.getLogger("openai").setLevel(logging.WARNING)
         if args.command == "check":
-            print("Конфигурация корректна. Ключи и токен заданы; API-соединения не проверялись.")
+            print(
+                f"Конфигурация корректна (версия {__version__}). "
+                "Ключи и токен заданы; API-соединения не проверялись."
+            )
             return
         from .telegram_app import build_application
 

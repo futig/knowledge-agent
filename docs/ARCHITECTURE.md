@@ -85,6 +85,14 @@ Telegram-обработчики не ждут выполнения запрос�
 
 `LANGFUSE_CAPTURE_CONTENT=false` применяется ко всем спанам: клиентский mask рекурсивно заменяет содержимое `input`, `output` и `metadata` на `bytes`/`sha256`, сохраняя структурные ключи вроде `thread_id`, `name`, `role` и `langgraph_node`. `request_id` остаётся ключом связи задачи с Langfuse.
 
+Структурные логи не зависят от Langfuse: `logs.py` пишет JSON в stderr, `configure_logging` вызывается в CLI по `LOG_LEVEL`. `log_event` добавляет только безопасные поля (строки обрезаются до 200 символов, не-примитивы заменяются именем типа), `JsonFormatter` не выводит текст исключений, только `error_type`. `Service._execute` логирует события `request_started`, `request_finished`, `request_error`, `request_aborted` с `request_id`, длительностью, счётчиками инструментов/токенов и статусами без содержимого запроса/ответа; фоновые задачи — `job_started`/`job_finished`.
+
+`Service.status(owner)` возвращает версию, uptime, модель, активную задачу (если есть) либо состояние БД, число pending diff-предложений, pending memory-предложений и сохранённых предпочтений; Telegram `/status` форматирует этот ответ. При `close()` активные фоновые задачи получают отмену и ожидаются до 2 секунд.
+
+## Миграции и retention
+
+`Store._migrate` ведёт версионированную схему SQLite через `PRAGMA user_version` (текущая версия 7): миграции 1–5 создают базовые таблицы, renames, preferences и memory_proposals; миграция 6 добавляет `action`/`preference_id` в существующую `memory_proposals`; миграция 7 удаляет устаревшие таблицы `feedback` и `dialogue_log`. База с `user_version` больше поддерживаемой отклоняется с понятной ошибкой. `Store.cleanup(retention_days)` удаляет материалы старше срока, завершённые (`applied`/`rejected`/`expired`/`stale`/`failed`/`rolled_back`) предложения старше срока, осиротевшие `renames` и завершённые memory-предложения; pending/draft/applying записи и `preferences` не трогаются. Очистка запускается при старте `Service` и доступна через `Service.cleanup_retention()`; checkpoints и активный thread по-прежнему чистятся `/new`.
+
 ## Human in the loop
 
 `review` читает готовое предложение и вызывает `interrupt(payload)`. Перед interrupt нет создания новых записей или случайных ID: узел запускается сначала при продолжении.

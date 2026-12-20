@@ -13,9 +13,11 @@ from dataclasses import dataclass, field
 from filelock import FileLock, Timeout
 from langchain_core.messages import AIMessage, HumanMessage
 
+from . import __version__
 from .agent import Agent
 from .config import Settings
 from .llm import APIModel, Model
+from .logs import log_event
 from .models import AgentError
 from .proposals import Proposals
 from .runtime import TaskAborted, TaskControl, check_usage, report_progress, use_control
@@ -61,8 +63,12 @@ class Service:
         self.lock = threading.RLock()
         self._state_lock = threading.Lock()
         self._active: dict[int, BackgroundJob] = {}
+        self.started_at = time.monotonic()
         try:
             self.store = Store(settings.state_dir / "state.sqlite3")
+            cleaned = self.store.cleanup(settings.retention_days)
+            if any(cleaned.values()):
+                log_event(LOG, "retention_cleanup", **cleaned)
             self.checkpoints = sqlite3.connect(
                 settings.state_dir / "checkpoints.sqlite3", check_same_thread=False
             )
@@ -91,6 +97,16 @@ class Service:
             return
         self._closed = True
         try:
+            with self._state_lock:
+                jobs = list(self._active.values())
+            for job in jobs:
+                job.control.cancel("cancelled")
+            deadline = time.monotonic() + 2.0
+            for job in jobs:
+                remaining = max(0.0, deadline - time.monotonic())
+                if job.done.wait(timeout=remaining):
+                    continue
+                log_event(LOG, "shutdown_job_timeout", kind=job.kind)
             for name in ("model", "telemetry", "vault", "store", "checkpoints"):
                 value = getattr(self, name, None)
                 if value is not None and hasattr(value, "close"):
@@ -141,12 +157,31 @@ class Service:
             job = BackgroundJob(owner=owner, kind=kind, control=control, started=time.monotonic())
             holder["job"] = job
             self._active[owner] = job
+        log_event(LOG, "job_started", kind=kind, owner=owner)
 
         def run():
             try:
                 job.result = target(control)
             except BaseException as exc:
                 job.error = exc
+                log_event(
+                    LOG,
+                    "job_finished",
+                    kind=kind,
+                    outcome="error",
+                    error_type=type(exc).__name__,
+                )
+            else:
+                log_event(
+                    LOG,
+                    "job_finished",
+                    kind=kind,
+                    outcome="aborted"
+                    if (job.result or {}).get("aborted")
+                    else "waiting"
+                    if (job.result or {}).get("waiting")
+                    else "completed",
+                )
             finally:
                 job.done.set()
                 with self._state_lock:
@@ -169,6 +204,38 @@ class Service:
                 "elapsed_seconds": max(0.0, time.monotonic() - job.started),
                 "cancel_requested": job.control.cancel_requested,
             }
+
+    def status(self, owner: int) -> dict:
+        active = self.task_status(owner)
+        info = {
+            "version": __version__,
+            "uptime_seconds": round(max(0.0, time.monotonic() - self.started_at), 1),
+            "model": self.settings.llm_model,
+            "active_task": active,
+        }
+        if active is not None:
+            return info
+        with self.lock:
+            try:
+                database_ok = self.store.db.execute("SELECT 1").fetchone() is not None
+            except sqlite3.Error:
+                database_ok = False
+            info.update(
+                {
+                    "database_ok": database_ok,
+                    "pending_proposals": len(self.pending(owner)),
+                    "pending_memory": len(self.store.pending_memory_proposals(owner)),
+                    "preferences": len(self.store.preferences(owner)),
+                }
+            )
+        return info
+
+    def cleanup_retention(self) -> dict:
+        with self.lock:
+            cleaned = self.store.cleanup(self.settings.retention_days)
+        if any(cleaned.values()):
+            log_event(LOG, "retention_cleanup", **cleaned)
+        return cleaned
 
     def _aborted_answer(self, reason: str) -> str:
         if reason == "cancelled":
@@ -295,6 +362,7 @@ class Service:
         control: TaskControl | None = None,
     ):
         started = time.perf_counter()
+        log_event(LOG, "request_started", request_id=rid, resume=resume)
         if hasattr(self.model, "reset_usage"):
             self.model.reset_usage()
         aborted_reason = None
@@ -316,9 +384,11 @@ class Service:
             except TaskAborted as exc:
                 aborted_reason = exc.reason
                 self.telemetry.event(rid, "request_aborted", error_type=aborted_reason)
+                log_event(LOG, "request_aborted", request_id=rid, reason=aborted_reason)
                 self._finalize_aborted(owner, rid, aborted_reason)
             except Exception as exc:
                 self.telemetry.event(rid, "request_error", error_type=type(exc).__name__)
+                log_event(LOG, "request_error", request_id=rid, error_type=type(exc).__name__)
                 raise AgentError(
                     f"Запрос {rid[:8]} остановлен. Используйте /retry или /cancel; "
                     "для показанного предложения — /pending."
@@ -356,6 +426,23 @@ class Service:
             }
             if aborted_reason is not None:
                 result["aborted"] = aborted_reason
+            usage = metrics.get("token_usage") or {}
+            log_event(
+                LOG,
+                "request_finished",
+                request_id=rid,
+                resume=resume,
+                latency_ms=round(metrics["latency_ms"], 1),
+                tool_calls=metrics["tool_calls"],
+                tool_errors=metrics["tool_errors"],
+                token_input=usage.get("input_tokens"),
+                token_output=usage.get("output_tokens"),
+                waiting=result["waiting"],
+                completed=result["completed"],
+                aborted=aborted_reason,
+                proposals=len(result["proposals"]),
+                memory_proposals=len(result["memory_proposals"]),
+            )
             span.update(output=result["answer"], metadata=metrics)
             return result
 

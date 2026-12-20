@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlparse
 
 from pydantic import Field, SecretStr, model_validator
@@ -26,6 +27,8 @@ class Settings(BaseSettings):
     max_input_bytes: int = Field(default=49152, ge=1024, le=131072)
     request_timeout_seconds: int = Field(default=300, ge=5, le=3600)
     max_request_tokens: int = Field(default=120000, ge=1000, le=10000000)
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    retention_days: int = Field(default=30, ge=1, le=3650)
 
     @model_validator(mode="after")
     def validate_paths(self):
