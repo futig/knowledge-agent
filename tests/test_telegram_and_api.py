@@ -211,7 +211,7 @@ def test_application_can_build_without_network(env):
     service, _, _ = env
     app = build_application(service)
     assert app.concurrent_updates == 1  # one update at a time in current PTB
-    assert len(app.handlers[0]) == 21
+    assert len(app.handlers[0]) == 24
 
 
 def test_notes_command_lists_and_filters_paths_without_model(env):

@@ -16,6 +16,8 @@ def test_catalog_comes_from_decorated_functions_and_has_no_write_authority():
         "read_material",
         "prepare_change",
         "prepare_patch",
+        "propose_preference",
+        "propose_forget_preference",
         "finish_answer",
     }
     for t in catalog.values():
@@ -48,6 +50,10 @@ def test_prompt_redirects_catalog_and_file_views_to_commands():
     assert "/tags" in SYSTEM_PROMPT and "/backlinks" in SYSTEM_PROMPT
     assert "/meta <путь>" in SYSTEM_PROMPT
     assert "/rename" in SYSTEM_PROMPT
+    assert "/remember" in SYSTEM_PROMPT
+    assert "propose_preference" in SYSTEM_PROMPT
+    assert "propose_forget_preference" in SYSTEM_PROMPT
+    assert "/feedback" not in SYSTEM_PROMPT and "/history" not in SYSTEM_PROMPT
     assert "/help" in SYSTEM_PROMPT
     assert "list_notes" not in SYSTEM_PROMPT
     assert "inventory" not in SYSTEM_PROMPT

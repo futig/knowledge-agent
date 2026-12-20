@@ -8,6 +8,9 @@ from pathlib import Path
 
 from .models import AgentError
 
+MAX_PREFERENCES = 30
+MAX_PREFERENCE_CHARS = 500
+
 
 class Store:
     def __init__(self, path: Path):
@@ -35,8 +38,29 @@ class Store:
         CREATE TABLE IF NOT EXISTS renames (
           proposal_id TEXT PRIMARY KEY, owner INTEGER NOT NULL, package TEXT NOT NULL
         );
-        PRAGMA user_version=3;
+        CREATE TABLE IF NOT EXISTS preferences (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL,
+          text TEXT NOT NULL, created REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS memory_proposals (
+          id TEXT PRIMARY KEY, owner INTEGER NOT NULL, request_id TEXT NOT NULL,
+          text TEXT NOT NULL, rationale TEXT NOT NULL, action TEXT NOT NULL DEFAULT 'add',
+          preference_id INTEGER, status TEXT NOT NULL DEFAULT 'pending',
+          created REAL NOT NULL, chat_id INTEGER, message_id INTEGER
+        );
+        PRAGMA user_version=6;
         """)
+        columns = {
+            row[1] for row in self.db.execute("PRAGMA table_info(memory_proposals)").fetchall()
+        }
+        if "action" not in columns:
+            with self.db:
+                self.db.execute(
+                    "ALTER TABLE memory_proposals ADD COLUMN action TEXT NOT NULL DEFAULT 'add'"
+                )
+        if "preference_id" not in columns:
+            with self.db:
+                self.db.execute("ALTER TABLE memory_proposals ADD COLUMN preference_id INTEGER")
 
     def close(self):
         self.db.close()
@@ -141,6 +165,97 @@ class Store:
         if row is None:
             raise AgentError("Пакет переименования не найден.")
         return json.loads(row["package"])
+
+    def add_preference(self, owner: int, text: str) -> dict:
+        created = time.time()
+        with self.db:
+            cursor = self.db.execute(
+                "INSERT INTO preferences (owner, text, created) VALUES (?,?,?)",
+                (owner, text, created),
+            )
+            pref_id = cursor.lastrowid
+        return {"id": pref_id, "text": text, "created": created}
+
+    def preferences(self, owner: int) -> list[dict]:
+        return [
+            dict(row)
+            for row in self.db.execute(
+                "SELECT id, text, created FROM preferences WHERE owner=? ORDER BY id",
+                (owner,),
+            )
+        ]
+
+    def preference(self, owner: int, pref_id: int) -> dict:
+        row = self.db.execute(
+            "SELECT id, text, created FROM preferences WHERE id=? AND owner=?",
+            (pref_id, owner),
+        ).fetchone()
+        if row is None:
+            raise AgentError("Предпочтение не найдено.")
+        return dict(row)
+
+    def delete_preference(self, owner: int, pref_id: int) -> dict:
+        row = self.db.execute(
+            "SELECT id, text, created FROM preferences WHERE id=? AND owner=?",
+            (pref_id, owner),
+        ).fetchone()
+        if row is None:
+            raise AgentError("Предпочтение не найдено.")
+        with self.db:
+            self.db.execute("DELETE FROM preferences WHERE id=? AND owner=?", (pref_id, owner))
+        return dict(row)
+
+    def insert_memory_proposal(self, item: dict) -> dict:
+        keys = list(item)
+        with self.db:
+            self.db.execute(
+                f"INSERT INTO memory_proposals ({','.join(keys)}) "
+                f"VALUES ({','.join('?' for _ in keys)})",
+                [item[key] for key in keys],
+            )
+        return item
+
+    def memory_proposal(self, proposal_id: str, owner: int) -> dict:
+        row = self.db.execute(
+            "SELECT * FROM memory_proposals WHERE id=? AND owner=?",
+            (proposal_id, owner),
+        ).fetchone()
+        if row is None:
+            raise AgentError("Предложение памяти не найдено.")
+        return dict(row)
+
+    def pending_memory_proposals(self, owner: int, request_id: str | None = None) -> list[dict]:
+        if request_id is None:
+            rows = self.db.execute(
+                "SELECT * FROM memory_proposals WHERE owner=? AND status='pending' "
+                "ORDER BY created",
+                (owner,),
+            ).fetchall()
+        else:
+            rows = self.db.execute(
+                "SELECT * FROM memory_proposals WHERE owner=? AND status='pending' "
+                "AND request_id=? ORDER BY created",
+                (owner, request_id),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def bind_memory_preview(
+        self, proposal_id: str, owner: int, chat_id: int, message_id: int
+    ) -> None:
+        self.memory_proposal(proposal_id, owner)
+        with self.db:
+            self.db.execute(
+                "UPDATE memory_proposals SET chat_id=?, message_id=? "
+                "WHERE id=? AND owner=? AND status='pending'",
+                (chat_id, message_id, proposal_id, owner),
+            )
+
+    def update_memory_status(self, proposal_id: str, owner: int, status: str) -> None:
+        with self.db:
+            self.db.execute(
+                "UPDATE memory_proposals SET status=? WHERE id=? AND owner=?",
+                (status, proposal_id, owner),
+            )
 
     def add_material(self, material_id: str, owner: int, name: str, body: str):
         with self.db:

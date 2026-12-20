@@ -1,5 +1,6 @@
 """Decorated model-facing tools. Closures bind trusted services/state, not LLM arguments."""
 
+import time
 import uuid
 from typing import Annotated, Literal
 
@@ -16,6 +17,7 @@ from .models import (
     ProposalArgs,
     SourceRef,
 )
+from .storage import MAX_PREFERENCE_CHARS, MAX_PREFERENCES
 from .vault import digest
 
 
@@ -160,6 +162,132 @@ def build_tools(agent=None, state=None, call_id: str = ""):
         )
 
     @tool(parse_docstring=True)
+    def propose_preference(
+        text: Annotated[str, Field(min_length=1, max_length=MAX_PREFERENCE_CHARS)],
+        rationale: Annotated[str, Field(min_length=1, max_length=500)],
+    ) -> dict:
+        """Предложить сохранить долговременное предпочтение пользователя без немедленной записи.
+
+        Args:
+            text: Короткое правило или предпочтение в одно-два предложения.
+            rationale: Почему это следует сохранить; подтвердит пользователь.
+        """
+        value = text.strip()
+        reason = rationale.strip()
+        if not value:
+            raise AgentError("Текст предпочтения пуст.")
+        if not reason:
+            raise AgentError("Обоснование предпочтения пусто.")
+        owner = state["owner"]
+        store = agent.store
+        proposal_id = uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            state["request_id"] + ":" + str(state.get("replan_count", 0)) + ":" + call_id,
+        ).hex
+        try:
+            existing_proposal = store.memory_proposal(proposal_id, owner)
+        except AgentError:
+            pass
+        else:
+            return {
+                "memory_proposal_id": proposal_id,
+                "status": existing_proposal["status"],
+                "notice": "Предпочтение не сохранено; пользователь должен подтвердить его кнопкой.",
+            }
+        existing = store.preferences(owner)
+        if any(item["text"].casefold() == value.casefold() for item in existing):
+            raise AgentError("Такое предпочтение уже сохранено.")
+        if len(existing) >= MAX_PREFERENCES:
+            raise AgentError(f"Достигнут лимит {MAX_PREFERENCES} предпочтений.")
+        pending = store.pending_memory_proposals(owner)
+        if any(item["text"].casefold() == value.casefold() for item in pending):
+            raise AgentError("Такое предпочтение уже ожидает подтверждения.")
+        if sum(1 for item in pending if item["request_id"] == state["request_id"]) >= 3:
+            raise AgentError("Лимит 3 предложений памяти на запрос.")
+        store.insert_memory_proposal(
+            {
+                "id": proposal_id,
+                "owner": owner,
+                "request_id": state["request_id"],
+                "text": value,
+                "rationale": reason,
+                "action": "add",
+                "preference_id": None,
+                "status": "pending",
+                "created": time.time(),
+                "chat_id": None,
+                "message_id": None,
+            }
+        )
+        return {
+            "memory_proposal_id": proposal_id,
+            "status": "pending",
+            "notice": "Предпочтение не сохранено; пользователь должен подтвердить его кнопкой.",
+        }
+
+    @tool(parse_docstring=True)
+    def propose_forget_preference(
+        preference_id: Annotated[int, Field(ge=1)],
+        rationale: Annotated[str, Field(min_length=1, max_length=500)],
+    ) -> dict:
+        """Предложить удалить сохранённое предпочтение пользователя без немедленного удаления.
+
+        Args:
+            preference_id: ID предпочтения из saved_user_preferences.
+            rationale: Почему его следует удалить; подтвердит пользователь.
+        """
+        reason = rationale.strip()
+        if not reason:
+            raise AgentError("Обоснование удаления пусто.")
+        owner = state["owner"]
+        store = agent.store
+        proposal_id = uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            state["request_id"] + ":" + str(state.get("replan_count", 0)) + ":" + call_id,
+        ).hex
+        try:
+            existing_proposal = store.memory_proposal(proposal_id, owner)
+        except AgentError:
+            pass
+        else:
+            return {
+                "memory_proposal_id": proposal_id,
+                "status": existing_proposal["status"],
+                "action": existing_proposal["action"],
+                "notice": "Предпочтение не удалено; пользователь должен подтвердить кнопкой.",
+            }
+        preference = store.preference(owner, preference_id)
+        pending = store.pending_memory_proposals(owner)
+        if any(
+            item.get("action") == "forget" and item.get("preference_id") == preference_id
+            for item in pending
+        ):
+            raise AgentError("Удаление этого предпочтения уже ожидает подтверждения.")
+        if sum(1 for item in pending if item["request_id"] == state["request_id"]) >= 3:
+            raise AgentError("Лимит 3 предложений памяти на запрос.")
+        store.insert_memory_proposal(
+            {
+                "id": proposal_id,
+                "owner": owner,
+                "request_id": state["request_id"],
+                "text": preference["text"],
+                "rationale": reason,
+                "action": "forget",
+                "preference_id": preference_id,
+                "status": "pending",
+                "created": time.time(),
+                "chat_id": None,
+                "message_id": None,
+            }
+        )
+        return {
+            "memory_proposal_id": proposal_id,
+            "status": "pending",
+            "action": "forget",
+            "notice": "Предпочтение не удалено; пользователь должен подтвердить кнопкой.",
+        }
+
+    @tool(parse_docstring=True)
     def finish_answer(
         conclusion: Annotated[str, Field(min_length=1, max_length=800)],
         points: Annotated[
@@ -230,6 +358,8 @@ def build_tools(agent=None, state=None, call_id: str = ""):
         read_material,
         prepare_change,
         prepare_patch,
+        propose_preference,
+        propose_forget_preference,
         finish_answer,
     )
     for item in tools:

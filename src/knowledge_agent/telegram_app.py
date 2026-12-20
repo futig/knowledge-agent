@@ -32,11 +32,15 @@ HELP = """Я ищу и сопоставляю заметки в вашей Markd
 /meta <путь> — заголовок, теги, алиасы, статус и счётчики ссылок.
 /rename <старый> <новый> — переименовать/переместить заметку и обновить [[ссылки]].
 /move <старый> <новый> — то же, что /rename.
+/remember <текст> — сохранить долговременное предпочтение или правило.
+/memory — показать сохранённые предпочтения.
+/forget <ID> — удалить сохранённое предпочтение.
 /pending — показать ожидающие предложения и полный diff.
 /rollback <ID> — подготовить откат применённой правки.
 /cancel — отменить текущую задачу, включая выполняющуюся.
 /retry — продолжить задачу после ошибки.
-/new — очистить историю диалога и checkpoint-и, отменить текущую задачу.
+/new — очистить текущий контекст диалога и checkpoint-и, отменить задачу
+       (сохранённые предпочтения остаются).
 /status — проверить состояние и прогресс выполняющейся задачи.
 
 Запись происходит только после кнопки «Применить этот diff».
@@ -244,6 +248,27 @@ class TelegramUI:
         with self.service.lock:
             self.service.bind_preview(item["id"], self.owner, shown.chat_id, shown.message_id)
 
+    async def show_memory_proposal(self, message, item: dict):
+        forget = item.get("action") == "forget"
+        confirm_label = "Удалить из памяти" if forget else "Сохранить в память"
+        header = "Предлагается удалить предпочтение:" if forget else "Предлагаемое предпочтение:"
+        keyboard = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(confirm_label, callback_data="mem_yes:" + item["id"]),
+                    InlineKeyboardButton("Отклонить", callback_data="mem_no:" + item["id"]),
+                ]
+            ]
+        )
+        shown = await message.reply_text(
+            f"{header}\n{item['text']}\n\nОбоснование: {item['rationale']}",
+            reply_markup=keyboard,
+        )
+        with self.service.lock:
+            self.service.bind_memory_preview(
+                item["id"], self.owner, shown.chat_id, shown.message_id
+            )
+
     async def show_result(self, message, result: dict, *, announce: bool = True):
         if announce:
             await send_text(message, result["answer"])
@@ -253,6 +278,10 @@ class TelegramUI:
             if item.get("message_id"):
                 continue
             await self.show_proposal(message, item)
+        for item in result.get("memory_proposals", []):
+            if item.get("message_id"):
+                continue
+            await self.show_memory_proposal(message, item)
 
     async def _send_lines(self, message, body: str, filename: str):
         if len(body) <= 3500:
@@ -344,8 +373,8 @@ class TelegramUI:
                 self._require_idle_background()
                 await asyncio.to_thread(self.service.forget, self.owner)
                 await message.reply_text(
-                    "История диалога и checkpoint-и очищены, ожидающие предложения отменены. "
-                    "Файлы и журнал применённых правок сохранены."
+                    "Контекст диалога и checkpoint-и очищены, ожидающие предложения отменены. "
+                    "Сохранённые предпочтения, файлы и журнал применённых правок сохранены."
                 )
             elif name == "/rollback":
                 if len(context.args) != 1:
@@ -495,6 +524,37 @@ class TelegramUI:
                     self.service.rename, old_path, new_path, self.owner
                 )
                 await self.show_result(message, result)
+            elif name == "/remember":
+                self._require_idle_background()
+                body = message.text.partition(" ")[2].strip()
+                if not body:
+                    raise AgentError("Используйте /remember <текст>.")
+                item = await asyncio.to_thread(self.service.remember, self.owner, body)
+                await message.reply_text(f"Предпочтение сохранено. ID: {item['id']}.")
+            elif name == "/memory":
+                self._require_idle_background()
+                data = await asyncio.to_thread(self.service.memory, self.owner)
+                lines = []
+                if data["preferences"]:
+                    lines.append("Сохранённые предпочтения:")
+                    lines.extend(f"{item['id']}. {item['text']}" for item in data["preferences"])
+                else:
+                    lines.append("Сохранённых предпочтений нет.")
+                if data["pending"]:
+                    lines.append("")
+                    lines.append("Ожидают подтверждения:")
+                    for item in data["pending"]:
+                        action = "Удалить" if item.get("action") == "forget" else "Добавить"
+                        lines.append(f"- {action}: {item['text']}")
+                await self._send_lines(message, "\n".join(lines), "memory.txt")
+            elif name == "/forget":
+                if len(context.args) != 1:
+                    raise AgentError("Используйте /forget <ID предпочтения>.")
+                self._require_idle_background()
+                item = await asyncio.to_thread(
+                    self.service.forget_preference, self.owner, context.args[0]
+                )
+                await message.reply_text(f"Предпочтение {item['id']} удалено.")
             elif name == "/ingest":
                 self._require_idle_background()
                 body = message.text.partition(" ")[2].strip()
@@ -582,6 +642,33 @@ class TelegramUI:
             return
         message = query.message
         chat_id, message_id = message.chat_id, message.message_id
+        if action in {"mem_yes", "mem_no"}:
+            try:
+                result = await asyncio.to_thread(
+                    self.service.decide_memory,
+                    pid,
+                    self.owner,
+                    chat_id,
+                    message_id,
+                    action == "mem_yes",
+                )
+                with suppress(Exception):
+                    await query.edit_message_reply_markup(reply_markup=None)
+                if result["status"] == "applied":
+                    text = (
+                        "Предпочтение удалено из памяти."
+                        if result.get("action") == "forget"
+                        else "Предпочтение сохранено в память."
+                    )
+                else:
+                    text = "Предложение памяти отклонено."
+                with suppress(Exception):
+                    await query.edit_message_text(text)
+            except AgentError as exc:
+                await message.reply_text(str(exc))
+                with suppress(Exception):
+                    await query.edit_message_reply_markup(reply_markup=None)
+            return
 
         async def on_success(result):
             with suppress(Exception):
@@ -685,10 +772,15 @@ def build_application(service: Service) -> Application:
         "meta",
         "rename",
         "move",
+        "remember",
+        "memory",
+        "forget",
         "ingest",
     ):
         app.add_handler(CommandHandler(name, ui.command))
-    app.add_handler(CallbackQueryHandler(ui.callback, pattern=r"^(yes|no):[a-f0-9]{32}$"))
+    app.add_handler(
+        CallbackQueryHandler(ui.callback, pattern=r"^(yes|no|mem_yes|mem_no):[a-f0-9]{32}$")
+    )
     app.add_handler(
         MessageHandler((filters.TEXT & ~filters.COMMAND) | filters.Document.ALL, ui.message)
     )

@@ -19,7 +19,7 @@ from .llm import APIModel, Model
 from .models import AgentError
 from .proposals import Proposals
 from .runtime import TaskAborted, TaskControl, check_usage, report_progress, use_control
-from .storage import Store
+from .storage import MAX_PREFERENCE_CHARS, MAX_PREFERENCES, Store
 from .telemetry import Telemetry
 from .vault import Vault, digest
 
@@ -340,6 +340,7 @@ class Service:
                 "prepared_proposals": [
                     self.store.proposal(pid, owner) for pid in state.get("proposals", [])
                 ],
+                "memory_proposals": self.store.pending_memory_proposals(owner, rid),
                 "outcomes": state.get("outcomes", []),
                 "waiting": bool(self.pending(owner)),
                 "completed": state.get("completed", False),
@@ -620,6 +621,72 @@ class Service:
                 )
         return False
 
+    def remember(self, owner: int, text: str) -> dict:
+        with self.lock:
+            value = text.strip()
+            if not value:
+                raise AgentError("Текст предпочтения пуст.")
+            if len(value) > MAX_PREFERENCE_CHARS:
+                raise AgentError(f"Предпочтение длиннее {MAX_PREFERENCE_CHARS} символов.")
+            preferences = self.store.preferences(owner)
+            if any(item["text"].casefold() == value.casefold() for item in preferences):
+                raise AgentError("Такое предпочтение уже сохранено.")
+            if len(preferences) >= MAX_PREFERENCES:
+                raise AgentError(
+                    f"Достигнут лимит {MAX_PREFERENCES} предпочтений; удалите лишние через /forget."
+                )
+            return self.store.add_preference(owner, value)
+
+    def preferences(self, owner: int) -> list[dict]:
+        with self.lock:
+            return self.store.preferences(owner)
+
+    def forget_preference(self, owner: int, pref_id) -> dict:
+        with self.lock:
+            try:
+                value = int(pref_id)
+            except (TypeError, ValueError) as exc:
+                raise AgentError("ID предпочтения должен быть числом.") from exc
+            return self.store.delete_preference(owner, value)
+
+    def memory(self, owner: int) -> dict:
+        with self.lock:
+            return {
+                "preferences": self.store.preferences(owner),
+                "pending": self.store.pending_memory_proposals(owner),
+            }
+
+    def bind_memory_preview(
+        self, proposal_id: str, owner: int, chat_id: int, message_id: int
+    ) -> None:
+        with self.lock:
+            self.store.bind_memory_preview(proposal_id, owner, chat_id, message_id)
+
+    def decide_memory(
+        self, proposal_id: str, owner: int, chat_id: int, message_id: int, approve: bool
+    ) -> dict:
+        with self.lock:
+            item = self.store.memory_proposal(proposal_id, owner)
+            if item["status"] != "pending":
+                raise AgentError("Предложение памяти уже обработано.")
+            if item["chat_id"] != chat_id or item["message_id"] != message_id:
+                raise AgentError("Подтверждение не соответствует показанному предложению памяти.")
+            if not approve:
+                self.store.update_memory_status(proposal_id, owner, "rejected")
+                return self.store.memory_proposal(proposal_id, owner)
+            try:
+                if item.get("action") == "forget":
+                    if item.get("preference_id") is None:
+                        raise AgentError("Предпочтение не найдено.")
+                    self.forget_preference(owner, item["preference_id"])
+                else:
+                    self.remember(owner, item["text"])
+            except AgentError:
+                self.store.update_memory_status(proposal_id, owner, "failed")
+                raise
+            self.store.update_memory_status(proposal_id, owner, "applied")
+            return self.store.memory_proposal(proposal_id, owner)
+
     def _agent_threads(self, owner: int) -> set[str]:
         prefix = f"telegram:{owner}:"
         return {
@@ -632,6 +699,8 @@ class Service:
         with self.lock:
             old_threads = self._agent_threads(owner)
             self.cancel(owner)
+            for pending in self.store.pending_memory_proposals(owner):
+                self.store.update_memory_status(pending["id"], owner, "rejected")
             thread_id = self.store.new_session(owner)
             self.agent.graph.update_state(
                 self.agent.config(thread_id),
