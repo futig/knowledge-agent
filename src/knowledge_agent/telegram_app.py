@@ -30,6 +30,8 @@ HELP = """Я ищу и сопоставляю заметки в вашей Markd
 /links <путь> — исходящие wikilinks заметки.
 /backlinks <путь> — заметки, ссылающиеся на указанную.
 /meta <путь> — заголовок, теги, алиасы, статус и счётчики ссылок.
+/rename <старый> <новый> — переименовать/переместить заметку и обновить [[ссылки]].
+/move <старый> <новый> — то же, что /rename.
 /pending — показать ожидающие предложения и полный diff.
 /rollback <ID> — подготовить откат применённой правки.
 /cancel — отменить текущую задачу, включая выполняющуюся.
@@ -482,6 +484,17 @@ class TelegramUI:
                 if parsed.errors:
                     lines.append("Ошибки: " + "; ".join(parsed.errors[:3]))
                 await send_text(message, "\n".join(lines))
+            elif name in {"/rename", "/move"}:
+                if len(context.args) != 2:
+                    raise AgentError(f"Используйте {name} <старый путь.md> <новый путь.md>.")
+                self._require_idle_background()
+                old_path = context.args[0].removeprefix("note:")
+                new_path = context.args[1].removeprefix("note:")
+                await context.bot.send_chat_action(message.chat_id, ChatAction.TYPING)
+                result = await asyncio.to_thread(
+                    self.service.rename, old_path, new_path, self.owner
+                )
+                await self.show_result(message, result)
             elif name == "/ingest":
                 self._require_idle_background()
                 body = message.text.partition(" ")[2].strip()
@@ -670,6 +683,8 @@ def build_application(service: Service) -> Application:
         "links",
         "backlinks",
         "meta",
+        "rename",
+        "move",
         "ingest",
     ):
         app.add_handler(CommandHandler(name, ui.command))

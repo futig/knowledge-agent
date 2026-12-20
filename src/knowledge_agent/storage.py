@@ -32,7 +32,10 @@ class Store:
         CREATE TABLE IF NOT EXISTS sessions (
           owner INTEGER PRIMARY KEY, thread_id TEXT NOT NULL UNIQUE
         );
-        PRAGMA user_version=2;
+        CREATE TABLE IF NOT EXISTS renames (
+          proposal_id TEXT PRIMARY KEY, owner INTEGER NOT NULL, package TEXT NOT NULL
+        );
+        PRAGMA user_version=3;
         """)
 
     def close(self):
@@ -122,6 +125,22 @@ class Store:
                 (owner,),
             )
         ]
+
+    def save_rename(self, proposal_id: str, owner: int, package: dict):
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO renames (proposal_id, owner, package) VALUES (?,?,?)",
+                (proposal_id, owner, json.dumps(package, ensure_ascii=False)),
+            )
+
+    def rename_package(self, proposal_id: str, owner: int) -> dict:
+        row = self.db.execute(
+            "SELECT package FROM renames WHERE proposal_id=? AND owner=?",
+            (proposal_id, owner),
+        ).fetchone()
+        if row is None:
+            raise AgentError("Пакет переименования не найден.")
+        return json.loads(row["package"])
 
     def add_material(self, material_id: str, owner: int, name: str, body: str):
         with self.db:

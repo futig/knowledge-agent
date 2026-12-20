@@ -557,6 +557,25 @@ class Service:
                 control=control,
             )
 
+    def rename(self, old_path: str, new_path: str, owner: int) -> dict:
+        with self.lock:
+            self.ensure_idle(owner)
+            rid = uuid.uuid4().hex
+            item = self.proposals.rename(old_path, new_path, owner, rid)
+            return self._execute(
+                owner,
+                rid,
+                lambda callbacks: self.agent.run(
+                    owner,
+                    rid,
+                    f"Переименование {old_path} → {new_path}",
+                    self._thread(owner),
+                    proposal_id=item["id"],
+                    callbacks=callbacks,
+                    kind="rename",
+                ),
+            )
+
     def cancel(self, owner: int) -> bool:
         with self._state_lock:
             job = self._active.get(owner)

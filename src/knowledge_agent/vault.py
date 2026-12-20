@@ -3,7 +3,7 @@ import os
 import stat
 import uuid
 from collections import Counter
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from pathlib import Path, PurePosixPath
 
 from .models import AgentError, Conflict
@@ -50,20 +50,92 @@ class Vault:
     def close(self):
         os.close(self.fd)
 
-    @contextmanager
-    def parent(self, path: str):
-        parts = validate_path(path)
+    def _open_parent_fd(self, parts: tuple[str, ...], *, create: bool):
+        """Open the parent directory through directory fds, never following links.
+
+        Missing intermediate directories are created only when ``create`` is true
+        (new-note creation). On failure, directories created by this call are
+        removed again if they are still empty.
+        """
         fd = os.dup(self.fd)
+        created: list[str] = []
+        ok = False
         try:
-            for part in parts[:-1]:
-                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            for index, part in enumerate(parts[:-1]):
+                try:
+                    child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                except FileNotFoundError:
+                    if not create:
+                        return None
+                    try:
+                        os.mkdir(part, 0o700, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                    except OSError as exc:
+                        raise AgentError("Не удалось создать папку для заметки.") from exc
+                    else:
+                        created.append("/".join(parts[: index + 1]))
+                        with suppress(OSError):
+                            os.fsync(fd)
+                    try:
+                        child = os.open(
+                            part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
+                        )
+                    except OSError as exc:
+                        raise AgentError("Путь недоступен; ссылки и не-папки запрещены.") from exc
+                except OSError as exc:
+                    raise AgentError("Путь недоступен; ссылки и не-папки запрещены.") from exc
                 os.close(fd)
                 fd = child
-            yield fd, parts[-1]
-        except OSError as exc:
-            raise AgentError("Путь недоступен; ссылки и отсутствующие папки запрещены.") from exc
+            result = (fd, parts[-1], created)
+            fd = None
+            ok = True
+            return result
+        finally:
+            if fd is not None:
+                os.close(fd)
+            if created and not ok:
+                self._remove_created_dirs(created)
+
+    def missing_dirs(self, path: str) -> list[str]:
+        """Relative parent directories that do not exist yet for a valid path."""
+        parts = validate_path(path)
+        fd = os.dup(self.fd)
+        missing: list[str] = []
+        try:
+            for index, part in enumerate(parts[:-1]):
+                try:
+                    child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                except FileNotFoundError:
+                    missing = [
+                        "/".join(parts[:position]) for position in range(index + 1, len(parts))
+                    ]
+                    break
+                except OSError as exc:
+                    raise AgentError("Путь недоступен; ссылки и не-папки запрещены.") from exc
+                os.close(fd)
+                fd = child
+            return missing
         finally:
             os.close(fd)
+
+    def remove_empty_dirs(self, relative_paths: list[str]) -> None:
+        for relative in reversed(relative_paths):
+            parts = relative.split("/")
+            fd = os.dup(self.fd)
+            try:
+                for part in parts[:-1]:
+                    child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    os.close(fd)
+                    fd = child
+                os.rmdir(parts[-1], dir_fd=fd)
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+
+    def _remove_created_dirs(self, created: list[str]) -> None:
+        self.remove_empty_dirs(created)
 
     def _read_at(self, fd: int, name: str) -> bytes | None:
         try:
@@ -92,18 +164,33 @@ class Vault:
             os.close(file_fd)
 
     def read(self, path: str) -> bytes | None:
-        with self.parent(path) as (fd, name):
+        parts = validate_path(path)
+        opened = self._open_parent_fd(parts, create=False)
+        if opened is None:
+            return None
+        fd, name, _ = opened
+        try:
             return self._read_at(fd, name)
+        finally:
+            os.close(fd)
 
     def write(self, path: str, data: bytes | None, expected: str | None):
         """Atomic visibility + optimistic version guard. Caller holds the process lock.
 
-        A concurrent external editor is not part of this lock protocol; see SECURITY.md.
+        Missing parent directories are created only for ``expected is None``
+        (a new note), through directory fds with O_NOFOLLOW. A concurrent
+        external editor is not part of this lock protocol; see SECURITY.md.
         """
         if data is not None and len(data) > self.max_bytes:
             raise AgentError("Новая заметка превышает лимит размера.")
-        with self.parent(path) as (fd, name):
-            temp = f".agent-{uuid.uuid4().hex}.tmp"
+        parts = validate_path(path)
+        opened = self._open_parent_fd(parts, create=data is not None and expected is None)
+        if opened is None:
+            raise AgentError("Путь недоступен; ссылки и отсутствующие папки запрещены.")
+        fd, name, created = opened
+        success = False
+        temp = f".agent-{uuid.uuid4().hex}.tmp"
+        try:
             try:
                 if data is not None:
                     out = os.open(
@@ -128,11 +215,16 @@ class Vault:
                 else:
                     os.replace(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
                 os.fsync(fd)
+                success = True
             except FileExistsError as exc:
                 raise Conflict("Файл уже существует. Требуется новое предложение.") from exc
             finally:
                 with suppress(FileNotFoundError):
                     os.unlink(temp, dir_fd=fd)
+        finally:
+            os.close(fd)
+            if created and not success:
+                self._remove_created_dirs(created)
 
     def paths(self):
         """Never follow symlink directories; skip hidden trees, bound scan size."""

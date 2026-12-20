@@ -6,6 +6,12 @@ import uuid
 
 from .models import AgentError, Conflict, LineEdit, PatchArgs, ProposalArgs
 from .notes import validate_note
+from .rename import (
+    apply_rename_package,
+    build_rename_package,
+    recover_rename_package,
+    rename_preview,
+)
 from .storage import Store
 from .telemetry import Telemetry
 from .vault import Vault, digest, validate_path
@@ -103,6 +109,8 @@ def replace_lines(before: str, edits: list[LineEdit]) -> str:
 
 
 def preview(item: dict) -> str:
+    if item.get("kind") == "rename":
+        return item["after_text"] or ""
     diff = "".join(
         line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
         for line in difflib.unified_diff(
@@ -246,6 +254,25 @@ class Proposals:
         self.telemetry.event(rid, "proposal_created", proposal_id=item["id"], path=args.path)
         return item
 
+    def rename(self, old_path: str, new_path: str, owner: int, rid: str) -> dict:
+        package = build_rename_package(self.vault, old_path, new_path)
+        preview_text = rename_preview(package)
+        item = self._insert(
+            owner,
+            rid,
+            old_path,
+            package["old_text"],
+            preview_text,
+            f"Переименование: {old_path} → {new_path}",
+            [],
+            kind="rename",
+            base_hash=package["old_hash"],
+            after_hash=package["new_hash"],
+        )
+        self.store.save_rename(item["id"], owner, package)
+        self.telemetry.event(rid, "proposal_created", proposal_id=item["id"], path=old_path)
+        return item
+
     def revise(self, pid: str, owner: int, after_text: str) -> dict:
         """Replace a pending draft with a user-requested revision.
 
@@ -320,6 +347,20 @@ class Proposals:
         if not approve:
             self.store.status(pid, "rejected")
             return self.store.proposal(pid, owner)
+        if item["kind"] == "rename":
+            try:
+                package = self.store.rename_package(pid, owner)
+                self.store.status(pid, "applying")
+                apply_rename_package(self.vault, package)
+            except Conflict:
+                self.store.status(pid, "stale")
+                raise
+            except AgentError:
+                self.store.status(pid, "failed")
+                raise
+            self.store.status(pid, "applied")
+            self.telemetry.event(item["request_id"], "applied", proposal_id=pid, path=item["path"])
+            return self.store.proposal(pid, owner)
         try:
             self._validate_sources(item)
             # Persist intent + original content BEFORE the filesystem mutation.
@@ -365,18 +406,25 @@ class Proposals:
         rows = self.store.db.execute("SELECT * FROM proposals WHERE status='applying'").fetchall()
         for row in rows:
             item = dict(row)
-            try:
-                raw = self.vault.read(item["path"])
-                current = digest(raw) if raw is not None else None
-                status = (
-                    "applied"
-                    if current == item["after_hash"]
-                    else "draft"
-                    if current == item["base_hash"]
-                    else "stale"
-                )
-            except AgentError:
-                status = "stale"
+            if item["kind"] == "rename":
+                try:
+                    package = self.store.rename_package(item["id"], item["owner"])
+                    status = recover_rename_package(self.vault, package)
+                except AgentError:
+                    status = "failed"
+            else:
+                try:
+                    raw = self.vault.read(item["path"])
+                    current = digest(raw) if raw is not None else None
+                    status = (
+                        "applied"
+                        if current == item["after_hash"]
+                        else "draft"
+                        if current == item["base_hash"]
+                        else "stale"
+                    )
+                except AgentError:
+                    status = "stale"
             self.store.status(item["id"], status)
             if status == "applied" and item["kind"] == "rollback":
                 self.store.status(item["parent_id"], "rolled_back")

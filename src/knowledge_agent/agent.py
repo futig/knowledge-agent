@@ -36,6 +36,7 @@ Search_notes возвращает только 8 лучших совпадени
 Если просят показать содержимое файла, ответь: «Используйте /note <путь>».
 Для тегов используй /tags или /tag <тег>, для метаданных — /meta <путь>,
 для исходящих ссылок — /links <путь>, для обратных — /backlinks <путь>.
+Для переименования или перемещения заметки ответь: «Используйте /rename <старый путь> <новый путь>».
 Для такого перенаправления не вызывай search_notes, read_note или prepare_change, а заверши
 через finish_answer с clarification=true и без sources. Read_note используй
 только для проверки фактов и цитат в ответе. Если задача не решается доступными
@@ -63,6 +64,8 @@ expected_text должен ТОЧНО совпадать с прочитанны
 Перед следующей существующей строкой replacement должен заканчиваться переводом строки.
 Не заменяй непрочитанные строки и не удаляй сведения без просьбы пользователя.
 Для новой заметки используй prepare_change/create. append_section оставлен для совместимости.
+Если в пути новой заметки нет папок, они создаются только после подтверждения diff;
+для существующей заметки путь должен существовать.
 Сохраняй стиль заметки и включай ссылки на источники там, где это полезно.
 Перед дополнением прочитай файл. Указывай точные цитаты для новых фактов. Материал
 не доказывает истинность утверждений: отличай пересказ источника от вывода.
@@ -123,7 +126,8 @@ class Agent:
             builder.add_node(name, getattr(self, "_" + name))
         builder.add_edge(START, "prepare")
         builder.add_conditional_edges(
-            "prepare", lambda s: "review" if s["kind"] == "rollback" else "model"
+            "prepare",
+            lambda s: "review" if s["kind"] in {"rollback", "rename"} else "model",
         )
         builder.add_edge("model", "tools")
         builder.add_conditional_edges(
@@ -441,7 +445,7 @@ class Agent:
                     decision["approved"],
                 )
             except Conflict as exc:
-                needs_replan, error = True, str(exc)
+                needs_replan, error = item["kind"] == "edit", str(exc)
                 item = self.store.proposal(pid, state["owner"])
             except AgentError as exc:
                 error = str(exc)
@@ -472,11 +476,7 @@ class Agent:
         if state.get("review_again"):
             return "review"
         if state.get("needs_replan"):
-            return (
-                "replan"
-                if state["kind"] != "rollback" and state["replan_count"] < 2
-                else "finalize"
-            )
+            return "replan" if state["kind"] == "edit" and state["replan_count"] < 2 else "finalize"
         return "review" if state["review_index"] < len(state["proposals"]) else "finalize"
 
     def _replan(self, state: State):
@@ -543,7 +543,15 @@ class Agent:
         material: dict | None = None,
         proposal_id: str | None = None,
         callbacks: list | None = None,
+        kind: str | None = None,
     ) -> State:
+        resolved_kind = kind or ("rollback" if proposal_id else "edit")
+        if resolved_kind == "rename":
+            prepared_answer = "Подготовлено переименование. Требуется подтверждение diff."
+        elif proposal_id:
+            prepared_answer = "Подготовлен откат. Требуется подтверждение diff."
+        else:
+            prepared_answer = ""
         initial: State = {
             "owner": owner,
             "request_id": rid,
@@ -553,10 +561,10 @@ class Agent:
             "rounds": 0,
             "evidence": [],
             "proposals": [proposal_id] if proposal_id else [],
-            "answer": "Подготовлен откат. Требуется подтверждение diff." if proposal_id else "",
+            "answer": prepared_answer if proposal_id else "",
             "done": False,
             "retrieved_paths": [],
-            "kind": "rollback" if proposal_id else "edit",
+            "kind": resolved_kind,
             "review_index": 0,
             "decision": {},
             "outcomes": [],
