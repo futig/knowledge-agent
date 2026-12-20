@@ -2,10 +2,22 @@ import hashlib
 import os
 import stat
 import uuid
+from collections import Counter
 from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath
 
 from .models import AgentError, Conflict
+from .search import (
+    PHRASE_BOOST,
+    QueryTerm,
+    bm25_term_score,
+    contains_phrase,
+    document_title_tokens,
+    idf,
+    normalize_term,
+    parse_query_terms,
+    tokenize,
+)
 
 
 def digest(data: bytes) -> str:
@@ -154,7 +166,7 @@ class Vault:
         normalized = []
         seen = set()
         for term in terms:
-            value = term.strip().casefold()
+            value = normalize_term(term)
             if not value:
                 continue
             if len(value) > 200:
@@ -166,38 +178,113 @@ class Vault:
             raise AgentError("Поиску нужен хотя бы один непустой термин.")
         if len(normalized) > 20:
             raise AgentError("Слишком много поисковых терминов.")
-        results, skipped = [], 0
+        query_terms = parse_query_terms(normalized)
+        query_stems = {token for term in query_terms for token in term.unique}
+        documents = []
+        df: Counter = Counter()
+        skipped = 0
+        readable = 0
+        total_length = 0
         for path in self.paths():
             try:
                 raw = self.read(path)
                 if raw is None:
                     continue
-                lines = raw.decode("utf-8").splitlines()
+                text = raw.decode("utf-8")
             except AgentError:
                 skipped += 1
                 continue
-            title_score = sum(5 for t in normalized if t in path.casefold())
-            hits = [
-                (i, line)
-                for i, line in enumerate(lines, 1)
-                if any(t in line.casefold() for t in normalized)
+            readable += 1
+            doc_tokens = tokenize(text)
+            path_tokens = tokenize(path)
+            lines = text.splitlines()
+            title_tokens = document_title_tokens(lines, path)
+            total_length += len(doc_tokens)
+            doc_tf = Counter(token for token in doc_tokens if token in query_stems)
+            path_tf = Counter(token for token in path_tokens if token in query_stems)
+            title_tf = Counter(token for token in title_tokens if token in query_stems)
+            present = set(doc_tf) | set(path_tf) | set(title_tf)
+            for token in present:
+                df[token] += 1
+            matched = [
+                term
+                for term in query_terms
+                if term.matches(present, doc_tokens, path_tokens, title_tokens)
             ]
-            score = title_score + len(hits)
-            if score:
-                results.append(
-                    {
-                        "path": path,
-                        "score": score,
-                        "sha256": digest(raw),
-                        "snippets": [{"line": i, "text": s[:500]} for i, s in hits[:3]],
-                    }
-                )
-        results.sort(key=lambda item: (-item["score"], item["path"]))
+            if not matched:
+                continue
+            documents.append(
+                {
+                    "path": path,
+                    "sha256": digest(raw),
+                    "doc_len": len(doc_tokens),
+                    "doc_tf": doc_tf,
+                    "path_tf": path_tf,
+                    "title_tf": title_tf,
+                    "matched": matched,
+                }
+            )
+        avg_len = total_length / readable if readable else 1.0
+        results = []
+        for item in documents:
+            score = 0.0
+            for term in item["matched"]:
+                for token in term.unique:
+                    score += bm25_term_score(
+                        token=token,
+                        doc_tf=item["doc_tf"],
+                        path_tf=item["path_tf"],
+                        title_tf=item["title_tf"],
+                        doc_len=item["doc_len"],
+                        avg_doc_len=avg_len,
+                        doc_count=readable,
+                        df=df,
+                    )
+                if len(term.tokens) >= 2:
+                    score += PHRASE_BOOST * sum(idf(token, readable, df) for token in term.unique)
+            results.append((score, item))
+        results.sort(key=lambda pair: (-pair[0], pair[1]["path"]))
+        top = results[:8]
+        output = []
+        for score, item in top:
+            output.append(
+                {
+                    "path": item["path"],
+                    "score": round(score, 6),
+                    "sha256": item["sha256"],
+                    "snippets": self._snippets(item["path"], item["sha256"], item["matched"]),
+                }
+            )
         return {
             "terms": normalized,
-            "results": results[:8],
+            "results": output,
             "matched": len(results),
             "skipped": skipped,
-            "notice": "Лексический поиск по переданным терминам; "
-            "отсутствие совпадений не доказывает отсутствие факта.",
+            "notice": "Лексический BM25-поиск с нормализацией и стеммингом по переданным "
+            "терминам; отсутствие совпадений не доказывает отсутствие факта.",
         }
+
+    def _snippets(
+        self, path: str, expected_sha: str, terms: list[QueryTerm], limit: int = 3
+    ) -> list[dict]:
+        try:
+            raw = self.read(path)
+        except AgentError:
+            return []
+        if raw is None or digest(raw) != expected_sha:
+            return []
+        lines = raw.decode("utf-8").splitlines()
+        snippets = []
+        for number, line in enumerate(lines, 1):
+            line_tokens = tokenize(line)
+            if not any(
+                contains_phrase(line_tokens, term.tokens)
+                if len(term.tokens) >= 2
+                else term.unique[0] in line_tokens
+                for term in terms
+            ):
+                continue
+            snippets.append({"line": number, "text": line[:500]})
+            if len(snippets) >= limit:
+                break
+        return snippets
