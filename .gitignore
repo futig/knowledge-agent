@@ -18,3 +18,5 @@ vault/
 !requirements-langfuse.lock
 local
 vault
+!evals/fixtures/vault/
+!evals/fixtures/vault/**
