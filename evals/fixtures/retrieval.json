@@ -1,0 +1,98 @@
+[
+  {
+    "id": "q01",
+    "query": "Что такое BM25?",
+    "terms": ["bm25", "вес термина"],
+    "relevant": ["search/bm25.md"]
+  },
+  {
+    "id": "q02",
+    "query": "Как учитывается inverse document frequency?",
+    "terms": ["inverse document frequency", "idf"],
+    "relevant": ["search/bm25.md"]
+  },
+  {
+    "id": "q03",
+    "query": "Что представляют собой эмбеддинги?",
+    "terms": ["эмбеддинги", "вектор"],
+    "relevant": ["search/embeddings.md"]
+  },
+  {
+    "id": "q04",
+    "query": "Как измеряется близость векторов?",
+    "terms": ["косинусная близость", "cosine similarity"],
+    "relevant": ["search/embeddings.md"]
+  },
+  {
+    "id": "q05",
+    "query": "Зачем нужен стемминг?",
+    "terms": ["стемминг", "основа слова"],
+    "relevant": ["search/stemming.md"]
+  },
+  {
+    "id": "q06",
+    "query": "Как делить документы на чанки?",
+    "terms": ["чанки", "перекрытие"],
+    "relevant": ["rag/chunking.md"]
+  },
+  {
+    "id": "q07",
+    "query": "Что делает переранжирование?",
+    "terms": ["переранжирование", "reranking"],
+    "relevant": ["rag/reranking.md"]
+  },
+  {
+    "id": "q08",
+    "query": "Что такое RAG?",
+    "terms": ["rag", "поиск", "генерация"],
+    "relevant": ["rag/basics.md"]
+  },
+  {
+    "id": "q09",
+    "query": "Какие инструменты доступны агенту?",
+    "terms": ["инструменты", "function calling"],
+    "relevant": ["agent/tools.md"]
+  },
+  {
+    "id": "q10",
+    "query": "Как хранится долговременная память?",
+    "terms": ["долговременная память", "предпочтения"],
+    "relevant": ["agent/memory.md"]
+  },
+  {
+    "id": "q11",
+    "query": "Что показывают Recall@k и MRR?",
+    "terms": ["recall@k", "mrr"],
+    "relevant": ["eval/metrics.md"]
+  },
+  {
+    "id": "q12",
+    "query": "Зачем нужны рубрики оценки?",
+    "terms": ["рубрики", "критерии"],
+    "relevant": ["eval/rubrics.md"]
+  },
+  {
+    "id": "q13",
+    "query": "Сравни BM25 и эмбеддинги",
+    "terms": ["bm25", "эмбеддинги"],
+    "relevant": ["search/bm25.md", "search/embeddings.md"]
+  },
+  {
+    "id": "q14",
+    "query": "Рецепт борща со свёклой",
+    "terms": ["борщ", "свёкла"],
+    "relevant": []
+  },
+  {
+    "id": "q15",
+    "query": "Курс биткоина сегодня",
+    "terms": ["биткоин", "курс"],
+    "relevant": []
+  },
+  {
+    "id": "q16",
+    "query": "Погода и пыль на Марсе",
+    "terms": ["марсоход", "пыль"],
+    "relevant": []
+  }
+]

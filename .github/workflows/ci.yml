@@ -18,7 +18,9 @@ jobs:
           python -m pip install --no-deps -e .
       - name: Lint
         run: |
-          ruff check src tests
-          ruff format --check src tests
+          ruff check src tests evals
+          ruff format --check src tests evals
       - name: Tests
         run: pytest --cov=knowledge_agent --cov-report=term-missing
+      - name: Deterministic rubrics
+        run: python -m evals.run
