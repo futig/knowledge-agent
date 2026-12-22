@@ -58,55 +58,18 @@ Live-прогон `live-01` выполнен 22.12.2026 на модели `deeps
 [summary.json](evals/live/results/live-01/summary.json). Харнесс и промпты судьи —
 в [`evals/live/`](evals/live/README.md).
 
-Офлайн-проверка без API:
-
-```bash
-.venv/bin/python -m evals.live.run collect --run live-01 --dry-run
-.venv/bin/python -m pytest -q tests/test_live_eval.py
-```
-
 Повторный полный прогон после изменений (тратит API-кредиты, только с явного разрешения):
 
 ```bash
 .venv/bin/python -m evals.live.run evaluate --run live-02 --allow-paid
 ```
 
-Важно: это малый синтетический набор из 4 задач; результат — baseline, а не доказательство
-качества на произвольной базе. Судья недетерминирован, выборку стоит периодически сверять вручную.
-
 ## Что проверяется
 
 - Юнит- и интеграционные тесты (`tests/`) на `ScriptedModel`: граф, инструменты, подтверждения,
   целостность версий, откат, поиск, Telegram/API, логи и миграции.
 - `evals/deterministic/` — детерминированные рубрики на временной копии фикстурной базы.
-- `evals/live/` — live-харнесс и прогон `live-01` для Task Success и Groundedness.
+- `evals/live/` — live-харнесс.
 
 Определения метрик — в [docs/METRICS.md](docs/METRICS.md), обзор наборов оценки — в
 [evals/README.md](evals/README.md).
-
-## Другие команды
-
-```bash
-.venv/bin/ruff check src tests evals
-.venv/bin/ruff format --check src tests evals
-make test
-make rubric          # синоним: make rubrics — только детерминированные рубрики
-make live-dry-run    # dry-run live-задач (LIVE_RUN=live-01 по умолчанию), без сети
-make live-report     # пересобрать summary из сохранённых live-кейсов
-make live-eval       # collect + judge + report, тратит API-кредиты (--allow-paid)
-make check
-```
-
-`make live-eval` запускает реальные платные вызовы; без явного разрешения используйте только
-`make live-dry-run` и `make live-report`.
-
-## Ограничения
-
-- Юнит-тесты и рубрики проверяют механику и инварианты на `ScriptedModel`, а не качество ответов
-  живой LLM.
-- `citation_integrity` проверяет структурную сторону цитирования (источник прочитан, диапазон строк
-  и SHA-256 совпадают), но не смысловую.
-- Фикстурный корпус мал (10 заметок) и предназначен для воспроизводимой регрессии.
-- Live-прогон выполнен только на 4 публичных синтетических задачах; LLM-судья недетерминирован,
-  нужна периодическая ручная сверка. После изменения кода агента нужно перезапустить тесты и
-  рубрики и сохранить новый отчёт с версией и коммитом.
