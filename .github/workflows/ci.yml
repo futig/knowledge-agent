@@ -23,4 +23,4 @@ jobs:
       - name: Tests
         run: pytest --cov=knowledge_agent --cov-report=term-missing
       - name: Deterministic rubrics
-        run: python -m evals.run
+        run: python -m evals.deterministic.run

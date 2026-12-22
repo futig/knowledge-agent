@@ -1,0 +1,26 @@
+{
+  "total_cases": 4,
+  "errors": 0,
+  "task_success_rate": {
+    "value": 1.0,
+    "numerator": 4,
+    "denominator": 4,
+    "n": 4
+  },
+  "groundedness": {
+    "value": 0.9512195121951219,
+    "numerator": 39,
+    "denominator": 41,
+    "annotated_cases": 4
+  },
+  "coverage": {
+    "judged_cases": 4,
+    "total_cases": 4,
+    "status": "final"
+  },
+  "run": "live-01",
+  "generated_at": "2026-12-22T07:50:46.028694+00:00",
+  "app_version": "0.3.0",
+  "git_commit": "e2be408fb6e1ce5bf01bc6f6324d8a4768dedf3a",
+  "model": "deepseek/deepseek-v4.1-flash@reasoning_effort=low"
+}

@@ -1,12 +1,12 @@
 """Tests for the rubric harness itself (metric formulas and fixture smoke test).
 
-The actual deterministic measurement of the agent is ``python -m evals.run``.
+The actual deterministic measurement of the agent is ``python -m evals.deterministic.run``.
 These tests only keep ``evals/`` reliable alongside the regular test suite.
 """
 
-from evals.harness import fixture_digest
-from evals.metrics import retrieval_scores, summarize_retrieval
-from evals.rubrics import run_all
+from evals.deterministic.harness import fixture_digest
+from evals.deterministic.metrics import retrieval_scores, summarize_retrieval
+from evals.deterministic.rubrics import run_all
 
 
 def test_retrieval_scores_handle_empty_and_multiple_relevant():

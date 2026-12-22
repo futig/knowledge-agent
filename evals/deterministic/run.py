@@ -10,7 +10,7 @@ from pathlib import Path
 
 from knowledge_agent import __version__
 
-from .harness import EVALS_DIR
+from .harness import SUITE_DIR
 from .rubrics import run_all
 
 
@@ -85,7 +85,7 @@ def render_markdown(result: dict) -> str:
         f"- Дата запуска (UTC): {result['generated_at']}",
         f"- Python: {result['python']}",
         f"- SHA-256 фикстурного корпуса: `{result['fixture_corpus_sha256']}`",
-        "- Команда: `.venv/bin/python -m evals.run --save`",
+        "- Команда: `.venv/bin/python -m evals.deterministic.run --save`",
         "- Сеть и API-ключи: не используются",
         "",
         "## Сводка",
@@ -167,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--save",
         action="store_true",
-        help="write evals/results/<date>-v<version>.{json,md}",
+        help="write evals/deterministic/results/<date>-v<version>.{json,md}",
     )
     args = parser.parse_args(argv)
 
@@ -175,7 +175,7 @@ def main(argv: list[str] | None = None) -> int:
     markdown = render_markdown(result)
     if args.save:
         date = datetime.now(UTC).strftime("%Y-%m-%d")
-        base = EVALS_DIR / "results" / f"{date}-v{result['app_version']}"
+        base = SUITE_DIR / "results" / f"{date}-v{result['app_version']}"
         json_path = base.with_name(base.name + ".json")
         markdown_path = base.with_name(base.name + ".md")
         _write_text(markdown_path, markdown)

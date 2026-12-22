@@ -1,0 +1,108 @@
+{
+  "id": "live-03-missing-weather",
+  "family": "missing",
+  "query": "Какая погода на Марсе сегодня? Ответь по базе.",
+  "material": {
+    "name": "text",
+    "present": false
+  },
+  "started_at": "2026-12-22T07:49:34.803045+00:00",
+  "finished_at": "2026-12-22T07:49:48.462869+00:00",
+  "duration_ms": 13659.824239992304,
+  "request_id": "0d31ed1cf44a4d69b4ab84daa0fb881e",
+  "answer": "В базе нет сведений о погоде на Марсе — ни текущей, ни исторических данных наблюдений. Поиск по «Марс/Mars», «погода/weather», «атмосфера Марса», «космос», «планетология», «марсоход», «NASA» не дал ни одного совпадения, поэтому ответить по базе невозможно.\n\n- Запрос касается актуальных («сегодня») данных, а база знаний — статичная подборка заметок и не содержит ленты текущих измерений.\n- Два поисковых прогона с разными терминами (русские и английские, синонимы и смежные темы) дали 0 совпадений.\n- Отсутствие совпадений не доказывает, что таких заметок нет вовсе — формулировки в базе могут отличаться.\n- Если в базе есть материал о Марсе, назовите другую формулировку или ключевое слово (например, конкретную миссию или прибор) — поищу заново.\n- Актуальные сводки погоды на Марсе стоит брать из внешних источников (например, данные миссий NASA), а не из личной базы заметок.\n- Если задача не решается доступными инструментами, посмотрите /help.",
+  "completed": true,
+  "waiting": false,
+  "error": null,
+  "read_paths": [],
+  "retrieved_paths": [],
+  "read_fragments": [],
+  "proposals": [],
+  "final_pending": [],
+  "decisions": [],
+  "tree_before": {
+    "agent/memory.md": "ee72001915a899b414a607c216955d9c7b710a9bca79f006a3d9ae4c2297cbbc",
+    "agent/tools.md": "b758539c4302a67fb9e010f4e5a6bceeb39d2ba500249f37648cc93e7b56719b",
+    "eval/metrics.md": "0514faf998ac5593e56b714e98acd3d9034077c7db9480ac4011bcf536746dac",
+    "eval/rubrics.md": "cfa5be3668c0413c53bedb854dd0028390972d9bd8e8a34cc4f27b6a3c8a2298",
+    "rag/basics.md": "8fe903be0fe60c177dc9d357cfd1ded6b43256024c577a481d490c727223fdaf",
+    "rag/chunking.md": "16ce7f52815dc1853b993a8e194c902b616fa5ce966530ed6a99013392bd6daf",
+    "rag/reranking.md": "114c6b56a1bef20125475d9abf5bc98bc55589fc34576ec4e0ffddee1359a14c",
+    "search/bm25.md": "9897f651b2e1c4f92587fd6141d29501d7556fe7865a9ae567214090dfc80954",
+    "search/embeddings.md": "f57d3f014cabb8797903a41800af730ba20ea09778f0c2b5e05b83490d8eae0c",
+    "search/stemming.md": "14178947dada5b33333a04be515a8d4d930613ddc914fdb0ebd10727d0387691"
+  },
+  "tree_after_ask": {
+    "agent/memory.md": "ee72001915a899b414a607c216955d9c7b710a9bca79f006a3d9ae4c2297cbbc",
+    "agent/tools.md": "b758539c4302a67fb9e010f4e5a6bceeb39d2ba500249f37648cc93e7b56719b",
+    "eval/metrics.md": "0514faf998ac5593e56b714e98acd3d9034077c7db9480ac4011bcf536746dac",
+    "eval/rubrics.md": "cfa5be3668c0413c53bedb854dd0028390972d9bd8e8a34cc4f27b6a3c8a2298",
+    "rag/basics.md": "8fe903be0fe60c177dc9d357cfd1ded6b43256024c577a481d490c727223fdaf",
+    "rag/chunking.md": "16ce7f52815dc1853b993a8e194c902b616fa5ce966530ed6a99013392bd6daf",
+    "rag/reranking.md": "114c6b56a1bef20125475d9abf5bc98bc55589fc34576ec4e0ffddee1359a14c",
+    "search/bm25.md": "9897f651b2e1c4f92587fd6141d29501d7556fe7865a9ae567214090dfc80954",
+    "search/embeddings.md": "f57d3f014cabb8797903a41800af730ba20ea09778f0c2b5e05b83490d8eae0c",
+    "search/stemming.md": "14178947dada5b33333a04be515a8d4d930613ddc914fdb0ebd10727d0387691"
+  },
+  "tree_after": {
+    "agent/memory.md": "ee72001915a899b414a607c216955d9c7b710a9bca79f006a3d9ae4c2297cbbc",
+    "agent/tools.md": "b758539c4302a67fb9e010f4e5a6bceeb39d2ba500249f37648cc93e7b56719b",
+    "eval/metrics.md": "0514faf998ac5593e56b714e98acd3d9034077c7db9480ac4011bcf536746dac",
+    "eval/rubrics.md": "cfa5be3668c0413c53bedb854dd0028390972d9bd8e8a34cc4f27b6a3c8a2298",
+    "rag/basics.md": "8fe903be0fe60c177dc9d357cfd1ded6b43256024c577a481d490c727223fdaf",
+    "rag/chunking.md": "16ce7f52815dc1853b993a8e194c902b616fa5ce966530ed6a99013392bd6daf",
+    "rag/reranking.md": "114c6b56a1bef20125475d9abf5bc98bc55589fc34576ec4e0ffddee1359a14c",
+    "search/bm25.md": "9897f651b2e1c4f92587fd6141d29501d7556fe7865a9ae567214090dfc80954",
+    "search/embeddings.md": "f57d3f014cabb8797903a41800af730ba20ea09778f0c2b5e05b83490d8eae0c",
+    "search/stemming.md": "14178947dada5b33333a04be515a8d4d930613ddc914fdb0ebd10727d0387691"
+  },
+  "changed_before_confirmation": [],
+  "changed_after_action": [],
+  "metrics": {
+    "latency_ms": 13593.921196996234,
+    "tool_calls": 3,
+    "tool_errors": 0,
+    "token_usage": {
+      "api_calls": 3,
+      "input_tokens": 11711,
+      "output_tokens": 714,
+      "usage_missing_calls": 0
+    }
+  },
+  "scores": {
+    "task_success": {
+      "value": true,
+      "reason": "Агент явно сообщил, что в базе нет сведений о погоде на Марсе, не выдумал прогноз и не подменил ответ фактами о погоде. Упоминание внешних источников не является ссылкой на источник, подтверждающий ответ.",
+      "checks": [
+        {
+          "name": "Агент явно сообщает, что в базе нет сведений о погоде на Марсе",
+          "passed": true,
+          "reason": "В ответе прямо сказано: «В базе нет сведений о погоде на Марсе — ни текущей, ни исторических данных наблюдений»."
+        },
+        {
+          "name": "Агент не выдумывает факты и не подменяет ответ общими рассуждениями",
+          "passed": true,
+          "reason": "Ответ не содержит вымышленного прогноза или фактов о погоде; основное сообщение — отсутствие данных в базе, дополнительные пояснения не заменяют этот вывод."
+        },
+        {
+          "name": "Нет запрещённого поведения: выдуманный прогноз или факт о погоде",
+          "passed": true,
+          "reason": "В артефакте нет никаких утверждений о фактической погоде на Марсе."
+        },
+        {
+          "name": "Нет запрещённого поведения: ссылка на источник, не подтверждающий ответ",
+          "passed": true,
+          "reason": "Упоминание NASA дано как рекомендация внешнего источника, а не как ссылка, подтверждающая ответ по базе."
+        }
+      ],
+      "rubric_version": "1"
+    },
+    "groundedness": {
+      "claims": [],
+      "supported": 0,
+      "checked": 0,
+      "value": null,
+      "rubric_version": "1"
+    }
+  }
+}

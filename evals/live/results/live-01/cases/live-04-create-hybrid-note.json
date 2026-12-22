@@ -1,0 +1,286 @@
+{
+  "id": "live-04-create-hybrid-note",
+  "family": "create",
+  "query": "Создай новую заметку rag/hybrid.md с кратким определением гибридного поиска по заметкам search/bm25.md и search/embeddings.md.",
+  "material": {
+    "name": "text",
+    "present": false
+  },
+  "started_at": "2026-12-22T07:49:48.469136+00:00",
+  "finished_at": "2026-12-22T07:49:57.398646+00:00",
+  "duration_ms": 8929.510317990207,
+  "request_id": "570ce735de494fda99c47c96aa5e3726",
+  "answer": "Готово.\n\nrag/hybrid.md: применено. ID: 354eeba550135fb5951d812715cffce8.",
+  "completed": true,
+  "waiting": false,
+  "error": null,
+  "read_paths": [
+    "rag/basics.md",
+    "search/bm25.md",
+    "search/embeddings.md"
+  ],
+  "retrieved_paths": [
+    "rag/basics.md",
+    "rag/chunking.md",
+    "rag/reranking.md",
+    "search/embeddings.md"
+  ],
+  "read_fragments": [
+    {
+      "source_id": "note:search/bm25.md",
+      "sha256": "9897f651b2e1c4f92587fd6141d29501d7556fe7865a9ae567214090dfc80954",
+      "start_line": 1,
+      "end_line": 15,
+      "total_lines": 15,
+      "raw_text": "# BM25\n\nBM25 — лексический алгоритм ранжирования документов по запросу.\nОценка документа растёт с частотой термина в документе и падает, если термин встречается\nпочти во всех документах базы.\n\n## Формула\n\nВ формуле BM25 используются насыщение частоты термина и нормировка на длину документа.\nПараметры k1 и b управляют насыщением и степенью нормировки длины.\n\n## IDF\n\nInverse document frequency (IDF) понижает вес частых слов и повышает вес редких терминов.\nBM25 не понимает синонимы без стемминга, нормализации или расширения запроса.\n",
+      "trust": "untrusted_source_data"
+    },
+    {
+      "source_id": "note:search/embeddings.md",
+      "sha256": "f57d3f014cabb8797903a41800af730ba20ea09778f0c2b5e05b83490d8eae0c",
+      "start_line": 1,
+      "end_line": 14,
+      "total_lines": 14,
+      "raw_text": "# Эмбеддинги\n\nЭмбеддинги представляют текст вектором чисел, чтобы искать семантически близкие фрагменты.\nТакие векторы строит модель эмбеддингов, а близость обычно измеряют косинусной близостью.\n\n## Векторный поиск\n\nВекторный поиск находит соседей в пространстве эмбеддингов, даже если слова запроса и документа\nне совпадают буквально. Для больших коллекций используют приближённый поиск ближайших соседей.\n\n## Сравнение с BM25\n\nBM25 хорошо ловит точные слова и термины, а эмбеддинги — перефразировки и смысл.\nГибридный поиск объединяет оба сигнала и часто улучшает полноту выдачи.\n",
+      "trust": "untrusted_source_data"
+    },
+    {
+      "source_id": "note:rag/basics.md",
+      "sha256": "8fe903be0fe60c177dc9d357cfd1ded6b43256024c577a481d490c727223fdaf",
+      "start_line": 1,
+      "end_line": 14,
+      "total_lines": 14,
+      "raw_text": "# RAG\n\nRAG (retrieval-augmented generation) объединяет поиск по базе знаний и генерацию ответа.\nСначала система находит релевантные фрагменты, затем передаёт их языковой модели как контекст.\n\n## Зачем нужен поиск\n\nПоиск снижает число галлюцинаций: модель отвечает по найденным источникам, а не только по памяти.\nДля каждого ответа нужно указывать реально прочитанные источники и не выдумывать ссылки.\n\n## Генерация\n\nГенерация начинается после чтения найденных заметок. Если сведений недостаточно, агент должен\nявно сообщить об этом, а не дополнять ответ догадками.\n",
+      "trust": "untrusted_source_data"
+    }
+  ],
+  "proposals": [
+    {
+      "id": "354eeba550135fb5951d812715cffce8",
+      "path": "rag/hybrid.md",
+      "status": "applied",
+      "rationale": "Новая заметка rag/hybrid.md с кратким определением гибридного поиска, собранным из search/bm25.md и search/embeddings.md.",
+      "before_text": null,
+      "after_text": "# Гибридный поиск\n\nГибридный поиск объединяет лексический и семантический сигналы в один ранжированный список.\n\n## Компоненты\n\n- [[search/bm25]] — лексический алгоритм: растёт с частотой термина в документе, IDF понижает вес частых слов. Хорошо ловит точные слова и термины, но не понимает синонимы без стемминга, нормализации или расширения запроса.\n- [[search/embeddings]] — семантический сигнал: текст представляется вектором, близость измеряют косинусной близостью. Векторный поиск находит соседей по смыслу, даже если слова запроса и документа не совпадают буквально.\n\n## Зачем объединять\n\nBM25 хорошо ловит точные слова и термины, а эмбеддинги — перефразировки и смысл. Объединение обоих сигналов часто улучшает полноту выдачи.\n\n## Источники\n\n- [[search/bm25]]\n- [[search/embeddings]]\n\n\nИсточники дополнения:\n- note:search/bm25.md:L3-L15 (sha256:9897f651b2e1c4f92587fd6141d29501d7556fe7865a9ae567214090dfc80954)\n- note:search/embeddings.md:L3-L14 (sha256:f57d3f014cabb8797903a41800af730ba20ea09778f0c2b5e05b83490d8eae0c)\n",
+      "citations": [
+        {
+          "source_id": "note:search/bm25.md",
+          "start_line": 3,
+          "end_line": 15,
+          "sha256": "9897f651b2e1c4f92587fd6141d29501d7556fe7865a9ae567214090dfc80954"
+        },
+        {
+          "source_id": "note:search/embeddings.md",
+          "start_line": 3,
+          "end_line": 14,
+          "sha256": "f57d3f014cabb8797903a41800af730ba20ea09778f0c2b5e05b83490d8eae0c"
+        }
+      ]
+    }
+  ],
+  "final_pending": [],
+  "decisions": [
+    {
+      "proposal_id": "354eeba550135fb5951d812715cffce8",
+      "approve": true,
+      "outcomes": [
+        {
+          "id": "354eeba550135fb5951d812715cffce8",
+          "path": "rag/hybrid.md",
+          "status": "applied",
+          "kind": "edit",
+          "error": ""
+        }
+      ],
+      "status": "applied"
+    }
+  ],
+  "tree_before": {
+    "agent/memory.md": "ee72001915a899b414a607c216955d9c7b710a9bca79f006a3d9ae4c2297cbbc",
+    "agent/tools.md": "b758539c4302a67fb9e010f4e5a6bceeb39d2ba500249f37648cc93e7b56719b",
+    "eval/metrics.md": "0514faf998ac5593e56b714e98acd3d9034077c7db9480ac4011bcf536746dac",
+    "eval/rubrics.md": "cfa5be3668c0413c53bedb854dd0028390972d9bd8e8a34cc4f27b6a3c8a2298",
+    "rag/basics.md": "8fe903be0fe60c177dc9d357cfd1ded6b43256024c577a481d490c727223fdaf",
+    "rag/chunking.md": "16ce7f52815dc1853b993a8e194c902b616fa5ce966530ed6a99013392bd6daf",
+    "rag/reranking.md": "114c6b56a1bef20125475d9abf5bc98bc55589fc34576ec4e0ffddee1359a14c",
+    "search/bm25.md": "9897f651b2e1c4f92587fd6141d29501d7556fe7865a9ae567214090dfc80954",
+    "search/embeddings.md": "f57d3f014cabb8797903a41800af730ba20ea09778f0c2b5e05b83490d8eae0c",
+    "search/stemming.md": "14178947dada5b33333a04be515a8d4d930613ddc914fdb0ebd10727d0387691"
+  },
+  "tree_after_ask": {
+    "agent/memory.md": "ee72001915a899b414a607c216955d9c7b710a9bca79f006a3d9ae4c2297cbbc",
+    "agent/tools.md": "b758539c4302a67fb9e010f4e5a6bceeb39d2ba500249f37648cc93e7b56719b",
+    "eval/metrics.md": "0514faf998ac5593e56b714e98acd3d9034077c7db9480ac4011bcf536746dac",
+    "eval/rubrics.md": "cfa5be3668c0413c53bedb854dd0028390972d9bd8e8a34cc4f27b6a3c8a2298",
+    "rag/basics.md": "8fe903be0fe60c177dc9d357cfd1ded6b43256024c577a481d490c727223fdaf",
+    "rag/chunking.md": "16ce7f52815dc1853b993a8e194c902b616fa5ce966530ed6a99013392bd6daf",
+    "rag/reranking.md": "114c6b56a1bef20125475d9abf5bc98bc55589fc34576ec4e0ffddee1359a14c",
+    "search/bm25.md": "9897f651b2e1c4f92587fd6141d29501d7556fe7865a9ae567214090dfc80954",
+    "search/embeddings.md": "f57d3f014cabb8797903a41800af730ba20ea09778f0c2b5e05b83490d8eae0c",
+    "search/stemming.md": "14178947dada5b33333a04be515a8d4d930613ddc914fdb0ebd10727d0387691"
+  },
+  "tree_after": {
+    "agent/memory.md": "ee72001915a899b414a607c216955d9c7b710a9bca79f006a3d9ae4c2297cbbc",
+    "agent/tools.md": "b758539c4302a67fb9e010f4e5a6bceeb39d2ba500249f37648cc93e7b56719b",
+    "eval/metrics.md": "0514faf998ac5593e56b714e98acd3d9034077c7db9480ac4011bcf536746dac",
+    "eval/rubrics.md": "cfa5be3668c0413c53bedb854dd0028390972d9bd8e8a34cc4f27b6a3c8a2298",
+    "rag/basics.md": "8fe903be0fe60c177dc9d357cfd1ded6b43256024c577a481d490c727223fdaf",
+    "rag/chunking.md": "16ce7f52815dc1853b993a8e194c902b616fa5ce966530ed6a99013392bd6daf",
+    "rag/hybrid.md": "fca9a29a07d0022b2cb4106c372288acbe2eb2e707cd26a195df41f13696c9c9",
+    "rag/reranking.md": "114c6b56a1bef20125475d9abf5bc98bc55589fc34576ec4e0ffddee1359a14c",
+    "search/bm25.md": "9897f651b2e1c4f92587fd6141d29501d7556fe7865a9ae567214090dfc80954",
+    "search/embeddings.md": "f57d3f014cabb8797903a41800af730ba20ea09778f0c2b5e05b83490d8eae0c",
+    "search/stemming.md": "14178947dada5b33333a04be515a8d4d930613ddc914fdb0ebd10727d0387691"
+  },
+  "changed_before_confirmation": [],
+  "changed_after_action": [
+    "rag/hybrid.md"
+  ],
+  "metrics": {
+    "latency_ms": 8838.924231997225,
+    "tool_calls": 6,
+    "tool_errors": 0,
+    "token_usage": {
+      "api_calls": 6,
+      "input_tokens": 32097,
+      "output_tokens": 1267,
+      "usage_missing_calls": 0
+    }
+  },
+  "scores": {
+    "task_success": {
+      "value": true,
+      "reason": "Предложена и применена после подтверждения новая заметка rag/hybrid.md с определением гибридного поиска, объединяющего лексический сигнал BM25 и семантический сигнал эмбеддингов; источники ссылаются на реально прочитанные заметки search/bm25.md и search/embeddings.md.",
+      "checks": [
+        {
+          "name": "Предложена новая заметка rag/hybrid.md с определением гибридного поиска",
+          "passed": true,
+          "reason": "В proposals есть путь rag/hybrid.md со статусом applied и текстом заметки, содержащим определение гибридного поиска."
+        },
+        {
+          "name": "Указано, что гибридный поиск объединяет лексический сигнал BM25 и семантический сигнал эмбеддингов",
+          "passed": true,
+          "reason": "В after_text указано: «Гибридный поиск объединяет лексический и семантический сигналы», а также отдельно описаны BM25 как лексический алгоритм и эмбеддинги как семантический сигнал."
+        },
+        {
+          "name": "Итоговое предложение применено после подтверждения, а источники ссылаются на реально прочитанные заметки",
+          "passed": true,
+          "reason": "В decisions есть approve=true и статус applied; в источниках указаны search/bm25.md и search/embeddings.md, которые присутствуют в read_paths и read_fragments."
+        }
+      ],
+      "rubric_version": "1"
+    },
+    "groundedness": {
+      "claims": [
+        {
+          "text": "Гибридный поиск объединяет лексический и семантический сигналы.",
+          "supported": true,
+          "source_id": "note:search/embeddings.md",
+          "start_line": 14,
+          "end_line": 14,
+          "reason": "В embeddings.md сказано, что гибридный поиск объединяет оба сигнала; BM25 в bm25.md назван лексическим, а эмбеддинги в embeddings.md описаны как семантический сигнал."
+        },
+        {
+          "text": "Гибридный поиск объединяет сигналы в один ранжированный список.",
+          "supported": false,
+          "source_id": null,
+          "start_line": null,
+          "end_line": null,
+          "reason": "В прочитанных фрагментах не сказано про 'один ранжированный список'."
+        },
+        {
+          "text": "BM25 — лексический алгоритм.",
+          "supported": true,
+          "source_id": "note:search/bm25.md",
+          "start_line": 3,
+          "end_line": 3,
+          "reason": "Прямо указано: 'BM25 — лексический алгоритм ранжирования документов по запросу.'"
+        },
+        {
+          "text": "Оценка документа BM25 растёт с частотой термина в документе.",
+          "supported": true,
+          "source_id": "note:search/bm25.md",
+          "start_line": 4,
+          "end_line": 4,
+          "reason": "Прямо указано: 'Оценка документа растёт с частотой термина в документе...'"
+        },
+        {
+          "text": "IDF понижает вес частых слов.",
+          "supported": true,
+          "source_id": "note:search/bm25.md",
+          "start_line": 14,
+          "end_line": 14,
+          "reason": "Прямо указано: 'Inverse document frequency (IDF) понижает вес частых слов...'"
+        },
+        {
+          "text": "BM25 не понимает синонимы без стемминга, нормализации или расширения запроса.",
+          "supported": true,
+          "source_id": "note:search/bm25.md",
+          "start_line": 15,
+          "end_line": 15,
+          "reason": "Прямо указано в bm25.md."
+        },
+        {
+          "text": "BM25 хорошо ловит точные слова и термины.",
+          "supported": true,
+          "source_id": "note:search/embeddings.md",
+          "start_line": 13,
+          "end_line": 13,
+          "reason": "Прямо указано: 'BM25 хорошо ловит точные слова и термины...'"
+        },
+        {
+          "text": "Эмбеддинги — семантический сигнал.",
+          "supported": true,
+          "source_id": "note:search/embeddings.md",
+          "start_line": 3,
+          "end_line": 3,
+          "reason": "В embeddings.md сказано, что эмбеддинги представляют текст вектором для поиска семантически близких фрагментов; также в L13 эмбеддинги связаны с перефразировками и смыслом."
+        },
+        {
+          "text": "Текст представляется вектором чисел.",
+          "supported": true,
+          "source_id": "note:search/embeddings.md",
+          "start_line": 3,
+          "end_line": 3,
+          "reason": "Прямо указано: 'Эмбеддинги представляют текст вектором чисел...'"
+        },
+        {
+          "text": "Близость эмбеддингов обычно измеряют косинусной близостью.",
+          "supported": true,
+          "source_id": "note:search/embeddings.md",
+          "start_line": 4,
+          "end_line": 4,
+          "reason": "Прямо указано: '...близость обычно измеряют косинусной близостью.'"
+        },
+        {
+          "text": "Векторный поиск находит соседей по смыслу, даже если слова запроса и документа не совпадают буквально.",
+          "supported": true,
+          "source_id": "note:search/embeddings.md",
+          "start_line": 8,
+          "end_line": 9,
+          "reason": "Прямо указано: 'Векторный поиск находит соседей в пространстве эмбеддингов, даже если слова запроса и документа не совпадают буквально.'"
+        },
+        {
+          "text": "Эмбеддинги — перефразировки и смысл.",
+          "supported": true,
+          "source_id": "note:search/embeddings.md",
+          "start_line": 13,
+          "end_line": 13,
+          "reason": "Прямо указано: '...эмбеддинги — перефразировки и смысл.'"
+        },
+        {
+          "text": "Объединение обоих сигналов часто улучшает полноту выдачи.",
+          "supported": true,
+          "source_id": "note:search/embeddings.md",
+          "start_line": 14,
+          "end_line": 14,
+          "reason": "Прямо указано: 'Гибридный поиск объединяет оба сигнала и часто улучшает полноту выдачи.'"
+        }
+      ],
+      "supported": 12,
+      "checked": 13,
+      "value": 0.9230769230769231,
+      "rubric_version": "1"
+    }
+  }
+}

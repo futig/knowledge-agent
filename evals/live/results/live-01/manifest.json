@@ -1,0 +1,16 @@
+{
+  "run": "live-01",
+  "created_at": "2026-12-22T07:48:27.696988+00:00",
+  "harness": "live-eval/1",
+  "app_version": "0.3.0",
+  "git_commit": "e2be408fb6e1ce5bf01bc6f6324d8a4768dedf3a",
+  "python": "3.12.3",
+  "model": "deepseek/deepseek-v4.1-flash@reasoning_effort=low",
+  "llm_base_url": "https://api.polza.ai/api/v1",
+  "max_tool_rounds": 30,
+  "prompt_sha256": "bb81d4a35a4486ea286d176904757fdafedfa444c0d9963fed07b83422ea8502",
+  "corpus_digest": "9dfdc17b54c1d1072ea106b6447d0ea1d19a168eabb2f986905792dc27c24bf9",
+  "dataset_file": "evals/live/fixtures/tasks.json",
+  "dataset_sha256": "a2792c731cff2525ae83e4f7ec449fb004447ea9447c47008fcd9687020b7d82",
+  "task_count": 4
+}

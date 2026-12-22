@@ -19,9 +19,10 @@ from knowledge_agent.storage import Store
 from knowledge_agent.telemetry import Telemetry
 from knowledge_agent.vault import Vault, digest
 
-EVALS_DIR = Path(__file__).resolve().parent
+EVALS_DIR = Path(__file__).resolve().parents[1]
+SUITE_DIR = Path(__file__).resolve().parent
 FIXTURE_VAULT = EVALS_DIR / "fixtures" / "vault"
-RETRIEVAL_FILE = EVALS_DIR / "fixtures" / "retrieval.json"
+RETRIEVAL_FILE = SUITE_DIR / "fixtures" / "retrieval.json"
 
 OWNER = 42
 CHAT = 42

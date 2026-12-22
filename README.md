@@ -139,7 +139,7 @@ Python-приложение для одного пользователя и од
 | `telemetry.py` | Langfuse-спаны, события и маскирование содержимого |
 | `logs.py` | Структурные JSON-логи, безопасные поля и формат без содержимого |
 | `tests/` | Автотесты на `ScriptedModel` и временных каталогах |
-| `evals/` | Детерминированные рубрики, фикстуры, результаты и инструкция в [evals/README.md](evals/README.md) |
+| `evals/` | Два набора оценки: `deterministic/` и `live/`, обзор в [evals/README.md](evals/README.md) |
 | `TESTING.md` | Команды запуска тестов и рубрик, результаты и версия |
 
 Архитектура и решения: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
