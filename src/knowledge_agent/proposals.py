@@ -273,11 +273,12 @@ class Proposals:
         self.telemetry.event(rid, "proposal_created", proposal_id=item["id"], path=old_path)
         return item
 
-    def revise(self, pid: str, owner: int, after_text: str) -> dict:
+    def revise(self, pid: str, owner: int, after_text: str, *, path: str | None = None) -> dict:
         """Replace a pending draft with a user-requested revision.
 
         The file is not touched: only the approved diff changes. The same proposal
         ID keeps the paused graph valid; the old Telegram document is rebound by UI.
+        A new note's path may be changed; existing notes use /move.
         """
         item = self.store.proposal(pid, owner)
         if item["status"] not in {"draft", "pending"}:
@@ -285,13 +286,23 @@ class Proposals:
         _reject_nul(after_text)
         if not after_text.strip():
             raise AgentError("Пустой результат ревизии.")
-        if after_text == item["after_text"]:
+        target_path = item["path"] if path is None else path.strip()
+        path_changed = target_path != item["path"]
+        if path_changed:
+            if item["before_text"] is not None:
+                raise AgentError(
+                    "Менять путь можно только у новой заметки; для существующей используйте /move."
+                )
+            if self.vault.read(target_path) is not None:
+                raise Conflict("Заметка уже существует по выбранному пути.")
+        if after_text == item["after_text"] and not path_changed:
             raise AgentError("Черновик не изменился; уточните инструкцию.")
         if len(after_text.encode()) > self.vault.max_bytes:
             raise AgentError("Результат превышает лимит размера заметки.")
-        self._validate_markdown(after_text, item["path"])
+        self._validate_markdown(after_text, target_path)
         self.store.revise_proposal(
             pid,
+            target_path,
             after_text,
             digest(after_text.encode()),
             time.time() + self.ttl_hours * 3600,

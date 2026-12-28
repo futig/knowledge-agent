@@ -60,7 +60,7 @@ class ScriptedModel:
     def summarize(self, summary, turns):
         return ""
 
-    def revise(self, draft, instruction, path=""):
+    def revise(self, draft, instruction, path="", *, allow_path_change=False):
         raise AssertionError("Unexpected revision")
 
 

@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     max_request_tokens: int = Field(default=120000, ge=1000, le=10000000)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     retention_days: int = Field(default=30, ge=1, le=3650)
+    retention_cleanup_interval_seconds: float = Field(default=86400.0, ge=0, le=2592000)
 
     @model_validator(mode="after")
     def validate_paths(self):

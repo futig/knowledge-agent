@@ -197,11 +197,18 @@ class Store:
                 (proposal_id,),
             )
 
-    def revise_proposal(self, proposal_id: str, after_text: str, after_hash: str, expires: float):
+    def revise_proposal(
+        self,
+        proposal_id: str,
+        path: str,
+        after_text: str,
+        after_hash: str,
+        expires: float,
+    ):
         with self.db:
             self.db.execute(
-                "UPDATE proposals SET after_text=?,after_hash=?,expires=? WHERE id=?",
-                (after_text, after_hash, expires, proposal_id),
+                "UPDATE proposals SET path=?,after_text=?,after_hash=?,expires=? WHERE id=?",
+                (path, after_text, after_hash, expires, proposal_id),
             )
 
     def pending(self, owner: int) -> list[dict]:

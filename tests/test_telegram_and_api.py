@@ -211,7 +211,7 @@ def test_application_can_build_without_network(env):
     service, _, _ = env
     app = build_application(service)
     assert app.concurrent_updates == 1  # one update at a time in current PTB
-    assert len(app.handlers[0]) == 24
+    assert len(app.handlers[0]) == 22
 
 
 def test_notes_command_lists_and_filters_paths_without_model(env):
@@ -297,6 +297,45 @@ def test_openai_adapter_passes_strict_function_schemas(env):
             schema = tool["function"]["parameters"]
             assert schema["additionalProperties"] is False
             assert set(schema["required"]) == set(schema["properties"])
+    finally:
+        model.close()
+
+
+def test_openai_adapter_revision_returns_draft_and_path(env):
+    service, _, _ = env
+    settings = service.settings.model_copy(update={"llm_api_key": "unused"})
+    from pydantic import SecretStr
+
+    settings.llm_api_key = SecretStr("test-not-a-secret")
+    model = APIModel(settings)
+    try:
+        completion = ChatCompletion.model_validate(
+            {
+                "id": "test-revise",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "test",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(
+                                {"draft": "# New\n\nТекст.\n", "path": "Topics/New.md"}
+                            ),
+                        },
+                    }
+                ],
+            }
+        )
+        model.client.chat.completions.create = Mock(return_value=completion)
+        result = model.revise("# New\n", "Перенеси в Topics", "New.md", allow_path_change=True)
+        assert result == {"draft": "# New\n\nТекст.\n", "path": "Topics/New.md"}
+        kwargs = model.client.chat.completions.create.call_args.kwargs
+        context = json.loads(kwargs["messages"][1]["content"])
+        assert context["allow_path_change"] is True
+        assert context["path"] == "New.md"
     finally:
         model.close()
 

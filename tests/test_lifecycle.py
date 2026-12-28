@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
-from knowledge_agent.models import AgentError
+from knowledge_agent.models import AgentError, Conflict
 from knowledge_agent.service import Service
 from knowledge_agent.telegram_app import TelegramUI
 
@@ -176,6 +176,72 @@ def test_revise_new_note_draft_and_create_on_confirmation(env):
     service.bind_preview(pid, 42, 42, 11)
     service.decide(pid, 42, 42, 11, True)
     assert (vault / "New.md").read_text() == revised
+
+
+def _new_note_proposal(service, model):
+    model.actions = [
+        ("read_note", {"path": "RAG.md", "start_line": 1}),
+        (
+            "prepare_change",
+            {
+                "path": "New.md",
+                "operation": "create",
+                "heading": "",
+                "content": "# New\n\nТекст заметки.\n",
+                "rationale": "Новая заметка.",
+                "citations": [{"source_id": "note:RAG.md", "start_line": 1, "end_line": 3}],
+            },
+        ),
+        finish(),
+    ]
+    result = service.ask(42, "Создай заметку")
+    return result["proposals"][0]["id"]
+
+
+def test_revise_new_note_can_change_path_without_changing_text(env):
+    service, model, vault = env
+    pid = _new_note_proposal(service, model)
+    service.bind_preview(pid, 42, 42, 10)
+    original = service.store.proposal(pid, 42)["after_text"]
+    model.revision = {"draft": original, "path": "Topics/New.md"}
+    service.revise(pid, 42, "Перенеси в Topics")
+    assert model.revisions[-1]["allow_path_change"] is True
+    item = service.store.proposal(pid, 42)
+    assert item["path"] == "Topics/New.md"
+    assert item["after_text"] == original
+    assert item["message_id"] is None
+    assert not (vault / "New.md").exists()
+    assert not (vault / "Topics").exists()
+    service.bind_preview(pid, 42, 42, 11)
+    service.decide(pid, 42, 42, 11, True)
+    assert (vault / "Topics" / "New.md").read_text() == original
+    assert not (vault / "New.md").exists()
+
+
+def test_revise_new_note_rejects_existing_target_path(env):
+    service, model, _ = env
+    pid = _new_note_proposal(service, model)
+    service.bind_preview(pid, 42, 42, 10)
+    original = service.store.proposal(pid, 42)["after_text"]
+    model.revision = {"draft": original, "path": "RAG.md"}
+    with pytest.raises(Conflict, match="уже существует"):
+        service.revise(pid, 42, "Перенеси в RAG.md")
+    item = service.store.proposal(pid, 42)
+    assert item["path"] == "New.md"
+    assert item["after_text"] == original
+    assert item["message_id"] == 10
+
+
+def test_revise_existing_note_cannot_change_path(env, native_proposal):
+    service, model, _ = env
+    pid = native_proposal["id"]
+    service.bind_preview(pid, 42, 42, 10)
+    model.revision = {"draft": native_proposal["after_text"], "path": "Moved.md"}
+    with pytest.raises(AgentError, match="только у новой заметки"):
+        service.revise(pid, 42, "Перенеси в Moved.md")
+    item = service.store.proposal(pid, 42)
+    assert item["path"] == "RAG.md"
+    assert item["message_id"] == 10
 
 
 def test_stale_callback_replans_without_automatic_write(env, native_proposal):

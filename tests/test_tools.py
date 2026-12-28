@@ -49,7 +49,7 @@ def test_prompt_redirects_catalog_and_file_views_to_commands():
     assert "/note <путь>" in SYSTEM_PROMPT
     assert "/tags" in SYSTEM_PROMPT and "/backlinks" in SYSTEM_PROMPT
     assert "/meta <путь>" in SYSTEM_PROMPT
-    assert "/rename" in SYSTEM_PROMPT
+    assert "/move" in SYSTEM_PROMPT
     assert "/remember" in SYSTEM_PROMPT
     assert "propose_preference" in SYSTEM_PROMPT
     assert "propose_forget_preference" in SYSTEM_PROMPT

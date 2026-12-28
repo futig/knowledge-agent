@@ -9,6 +9,7 @@ import pytest
 from openai.types.chat import ChatCompletion
 from pydantic import SecretStr
 
+from knowledge_agent import telegram_app
 from knowledge_agent.llm import APIModel
 from knowledge_agent.models import AgentError
 from knowledge_agent.runtime import TaskAborted, TaskControl, use_control
@@ -64,8 +65,8 @@ def test_background_job_reports_progress_and_cancels_cleanly(env):
     try:
         assert entered.wait(2)
         status = service.task_status(42)
-        assert status["kind"] == "ask" and "Раунд 1" in status["message"]
-        assert any("Раунд 1" in item["message"] for item in updates)
+        assert status["kind"] == "ask" and "мыслей: 1" in status["message"]
+        assert any("мыслей: 1" in item["message"] for item in updates)
         with pytest.raises(AgentError, match="уже выполняется"):
             service.start_job(42, "ask", lambda control: None)
         assert service.cancel(42) is True
@@ -240,16 +241,14 @@ def test_api_adapter_checks_control_and_bounds_timeout(env):
         model.close()
 
 
-def test_telegram_keeps_status_and_cancel_responsive_while_running(env):
+def test_telegram_keeps_progress_and_cancel_responsive_while_running(env):
     service, model, _ = env
     entered, release = _blocking_model(model)
     model.actions = [("search_notes", {"terms": ["RAG"]}), finish()]
     event = update(text="Найди RAG")
     context = SimpleNamespace(bot=SimpleNamespace(send_chat_action=AsyncMock()))
     busy_event = update(text="Ещё вопрос")
-    status_event = update(text="/status")
     cancel_event = update(text="/cancel")
-    status_after_cancel = update(text="/status")
 
     async def scenario():
         ui = TelegramUI(service)
@@ -257,19 +256,11 @@ def test_telegram_keeps_status_and_cancel_responsive_while_running(env):
         assert await asyncio.to_thread(entered.wait, 2)
         assert service.task_status(42) is not None
 
-        await ui.command(status_event, SimpleNamespace(args=[]))
-        assert "Выполняется задача" in status_event.effective_message.reply_text.call_args.args[0]
-
         await ui.message(busy_event, context)
         assert "выполняется задача" in busy_event.effective_message.reply_text.call_args.args[0]
 
         await ui.command(cancel_event, SimpleNamespace(args=[]))
         assert "Отмена запрошена" in cancel_event.effective_message.reply_text.call_args.args[0]
-
-        await ui.command(status_after_cancel, SimpleNamespace(args=[]))
-        assert (
-            "Отмена запрошена" in status_after_cancel.effective_message.reply_text.call_args.args[0]
-        )
 
         release.set()
         await ui.wait_background()
@@ -277,13 +268,143 @@ def test_telegram_keeps_status_and_cancel_responsive_while_running(env):
     asyncio.run(scenario())
     assert service.task_status(42) is None
     sent = [call.args[0] for call in event.effective_message.reply_text.await_args_list]
-    edited = [
-        call.args[0]
-        for call in event.effective_message.reply_text.return_value.edit_text.await_args_list
+    status_message = event.effective_message.reply_text.return_value
+    edited = [call.args[0] for call in status_message.edit_text.await_args_list]
+    assert any("отменена" in text for text in edited)
+    assert any("мыслей: 1" in text for text in sent + edited)
+    assert any(" · " in text and text.rsplit(" · ", 1)[1].endswith(" с") for text in sent + edited)
+    assert "Отменено." not in edited
+    status_message.delete.assert_not_awaited()
+
+
+def test_completed_answer_reuses_status_message_and_sends_tail(env):
+    service, model, _ = env
+    points = ["Б" * 500, "В" * 500, "Г" * 500, "Д" * 500]
+    long_answer = "А" * 700 + "\n\n" + "\n".join(f"- {point}" for point in points)
+    model.actions = [
+        (
+            "finish_answer",
+            {
+                "conclusion": "А" * 700,
+                "points": points,
+                "sources": [],
+                "insufficient_evidence": True,
+                "clarification": False,
+            },
+        )
     ]
-    assert any("отменена" in text for text in sent)
-    assert any("Раунд 1" in text for text in sent + edited)
-    assert "Отменено." in edited
+    event = update(text="Вопрос")
+    context = SimpleNamespace(bot=SimpleNamespace(send_chat_action=AsyncMock()))
+
+    async def scenario():
+        ui = TelegramUI(service)
+        await ui.message(event, context)
+        await ui.wait_background()
+
+    asyncio.run(scenario())
+    status_message = event.effective_message.reply_text.return_value
+    edits = [call.args[0] for call in status_message.edit_text.await_args_list]
+    assert edits[-1] == long_answer[:1800]
+    sent = [call.args[0] for call in event.effective_message.reply_text.await_args_list]
+    assert long_answer[1800:] in sent
+    status_message.delete.assert_not_awaited()
+
+
+def test_progress_accumulates_counters_without_per_tool_flashes(env):
+    service, model, _ = env
+    model.actions = [
+        ("search_notes", {"terms": ["RAG"]}),
+        ("read_note", {"path": "RAG.md", "start_line": 1}),
+        finish(),
+    ]
+    updates = []
+    job = service.start_job(
+        42,
+        "ask",
+        lambda control: service.ask(42, "Найди RAG", control=control),
+        on_progress=updates.append,
+    )
+    assert job.done.wait(2)
+    messages = [item["message"] for item in updates]
+    assert any("мыслей: 1" in text for text in messages)
+    assert any("поисков: 1" in text for text in messages)
+    assert any("чтений: 1" in text for text in messages)
+    assert not any("Читаю заметку" in text for text in messages)
+
+
+def test_telegram_progress_button_cancels_running_task(env):
+    service, model, _ = env
+    entered, release = _blocking_model(model)
+    model.actions = [("search_notes", {"terms": ["RAG"]}), finish()]
+    event = update(text="Найди RAG")
+    context = SimpleNamespace(bot=SimpleNamespace(send_chat_action=AsyncMock()))
+
+    async def scenario():
+        ui = TelegramUI(service)
+        await ui.message(event, context)
+        assert await asyncio.to_thread(entered.wait, 2)
+        calls = event.effective_message.reply_text.await_args_list
+        markup = next(
+            call.kwargs["reply_markup"] for call in calls if call.kwargs.get("reply_markup")
+        )
+        buttons = [button.callback_data for row in markup.inline_keyboard for button in row]
+        assert buttons == ["cancel"]
+
+        status_message = SimpleNamespace(reply_text=AsyncMock())
+        callback_event = SimpleNamespace(
+            effective_user=SimpleNamespace(id=42),
+            effective_chat=SimpleNamespace(type="private"),
+            effective_message=status_message,
+            callback_query=SimpleNamespace(
+                data="cancel",
+                answer=AsyncMock(),
+                message=status_message,
+            ),
+        )
+        await ui.callback(callback_event, SimpleNamespace())
+        assert "Отмена запрошена" in status_message.reply_text.call_args.args[0]
+        release.set()
+        await ui.wait_background()
+
+    asyncio.run(scenario())
+
+
+def test_progress_elapsed_format():
+    assert TelegramUI._format_elapsed(0) == "0 с"
+    assert TelegramUI._format_elapsed(59.9) == "59 с"
+    assert TelegramUI._format_elapsed(60) == "1:00"
+    assert TelegramUI._format_elapsed(125) == "2:05"
+
+
+def test_progress_message_refreshes_elapsed_time_while_idle(env, monkeypatch):
+    service, model, _ = env
+    entered, release = _blocking_model(model)
+    model.actions = [finish()]
+    event = update(text="Вопрос")
+    context = SimpleNamespace(bot=SimpleNamespace(send_chat_action=AsyncMock()))
+    real_monotonic = time.monotonic
+    now = [real_monotonic()]
+    monkeypatch.setattr(telegram_app, "PROGRESS_REFRESH_SECONDS", 0.02)
+    monkeypatch.setattr(telegram_app, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    async def scenario():
+        ui = TelegramUI(service)
+        await ui.message(event, context)
+        assert await asyncio.to_thread(entered.wait, 2)
+        status_message = event.effective_message.reply_text.return_value
+        now[0] += 70
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            texts = [call.args[0] for call in status_message.edit_text.await_args_list]
+            if any(" · 1:" in text for text in texts):
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError("Elapsed time was not refreshed while idle")
+        release.set()
+        await ui.wait_background()
+
+    asyncio.run(scenario())
 
 
 def test_telegram_background_job_error_is_reported(env):

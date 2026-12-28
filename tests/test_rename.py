@@ -162,7 +162,7 @@ def test_telegram_rename_command_shows_preview_and_confirms(env):
         reply_text=AsyncMock(),
         reply_document=AsyncMock(return_value=SimpleNamespace(chat_id=42, message_id=10)),
         chat_id=42,
-        text="/rename Old.md Folder/New.md",
+        text="/move Old.md Folder/New.md",
     )
     update = SimpleNamespace(
         effective_user=SimpleNamespace(id=42),

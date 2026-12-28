@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from contextlib import suppress
 from pathlib import PurePosixPath
 
@@ -19,44 +20,45 @@ from .models import AgentError
 from .proposals import preview
 from .service import Service
 
-HELP = """Я ищу и сопоставляю заметки в вашей Markdown-базе.
+HELP = """Помощник по вашей Markdown-базе знаний.
 
-Отправьте вопрос или .md/.txt-файл с задачей в подписи.
-Без подписи сравню материал с базой и предложу дополнения.
-/ingest <текст> — сравнить вставленный конспект с базой.
-/notes [папка] — список путей заметок, без участия модели.
-/note <путь> — отправить заметку файлом без участия модели.
-/tags — список тегов базы без участия модели.
-/tag <тег> — заметки с указанным тегом.
-/links <путь> — исходящие wikilinks заметки.
-/backlinks <путь> — заметки, ссылающиеся на указанную.
-/meta <путь> — заголовок, теги, алиасы, статус и счётчики ссылок.
-/rename <старый> <новый> — переименовать/переместить заметку и обновить [[ссылки]].
-/move <старый> <новый> — то же, что /rename.
-/remember <текст> — сохранить долговременное предпочтение или правило.
-/memory — показать сохранённые предпочтения.
-/forget <ID> — удалить сохранённое предпочтение.
-/pending — показать ожидающие предложения и полный diff.
-/rollback <ID> — подготовить откат применённой правки.
-/cancel — отменить текущую задачу, включая выполняющуюся.
-/retry — продолжить задачу после ошибки.
-/new — очистить текущий контекст диалога и checkpoint-и, отменить задачу
-       (сохранённые предпочтения остаются).
-/status — проверить состояние и прогресс выполняющейся задачи.
+Запросы и материалы:
+— обычный текст — вопрос или задача по базе
+— .md/.txt с подписью — файл и задача в подписи
+— .md/.txt без подписи — сравнить с базой и предложить дополнения
+/ingest <текст> — сравнить вставленный текст с базой
+/pending — показать ожидающие diff
+/rollback <ID> — откатить применённую правку
+/source <ID> — получить исходный материал
 
-Запись происходит только после кнопки «Применить этот diff».
-Проверьте полный файл .diff перед подтверждением.
-Пока задача выполняется, /status показывает прогресс, /cancel останавливает её;
-остальные запросы ждут завершения или отмены.
-Пока diff ожидает решения, текстовая инструкция изменяет именно этот черновик;
-новый запрос можно отправить после подтверждения или /cancel.
-Ссылки note:путь:L1-L5 указывают строки исходной версии заметки.
-Материалы material:ID сохраняются локально и доступны через /source <ID>.
+Заметки:
+/notes [папка] — список путей
+/note <путь> — заметка файлом
+/tags — теги с числом заметок
+/tag <тег> — заметки с тегом
+/links <путь> — исходящие ссылки
+/backlinks <путь> — обратные ссылки
+/meta <путь> — заголовок, теги, алиасы, статус
+/move <старый> <новый> — переименовать или переместить
+
+Память:
+/remember <текст> — сохранить предпочтение
+/memory — сохранённые предпочтения
+/forget <ID> — удалить предпочтение
+
+Управление:
+/cancel — отменить задачу
+/retry — продолжить после ошибки
+/new — новый диалог
+/start, /help — эта справка
+
+Запись в заметки — только после подтверждения diff кнопкой.
 """
 INGEST_TASK = (
     "Сравни приложенный материал с базой: что уже известно, что новое, "
     "есть ли противоречия. Предложи конкретные дополнения или новую заметку."
 )
+PROGRESS_REFRESH_SECONDS = 10
 
 
 def authorized(update: Update, owner: int) -> bool:
@@ -68,10 +70,14 @@ def authorized(update: Update, owner: int) -> bool:
     )
 
 
-async def send_text(message, body: str):
+def _text_chunks(body: str) -> list[str]:
     # Telegram counts UTF-16 units. 1800 Python codepoints <= 3600 UTF-16 units.
-    for start in range(0, len(body), 1800):
-        await message.reply_text(body[start : start + 1800], do_quote=False)
+    return [body[start : start + 1800] for start in range(0, len(body), 1800)]
+
+
+async def send_text(message, body: str):
+    for chunk in _text_chunks(body):
+        await message.reply_text(chunk, do_quote=False)
 
 
 class TelegramUI:
@@ -82,28 +88,37 @@ class TelegramUI:
 
     def _require_idle_background(self):
         if self.service.task_status(self.owner):
-            raise AgentError("Сейчас выполняется задача. /status — прогресс, /cancel — отменить.")
+            raise AgentError("Сейчас выполняется задача. Дождитесь завершения или /cancel.")
 
     async def wait_background(self):
         """Wait for jobs started by this UI (used by tests and graceful shutdown)."""
         while self._background:
             await asyncio.gather(*list(self._background))
 
-    async def _edit_status(self, status_message, text: str):
+    async def _edit_status(self, status_message, text: str, *, reply_markup=None):
         with suppress(Exception):
-            await status_message.edit_text(text)
+            await status_message.edit_text(text, reply_markup=reply_markup)
 
     @staticmethod
-    def _final_status(result: dict) -> str:
-        if result.get("aborted") == "cancelled":
-            return "Отменено."
-        if result.get("aborted"):
-            return "Остановлено по лимиту."
-        if result.get("waiting"):
-            return "Ожидает подтверждения."
-        if result.get("completed"):
-            return "Готово."
-        return "Завершено."
+    def _progress_keyboard():
+        return InlineKeyboardMarkup([[InlineKeyboardButton("/cancel", callback_data="cancel")]])
+
+    @staticmethod
+    def _format_elapsed(seconds: float) -> str:
+        total = max(0, int(seconds))
+        if total < 60:
+            return f"{total} с"
+        return f"{total // 60}:{total % 60:02d}"
+
+    @classmethod
+    def _with_elapsed(cls, text: str, started: float) -> str:
+        return f"{text} · {cls._format_elapsed(time.monotonic() - started)}"
+
+    async def _cancel_text(self) -> str:
+        running = await asyncio.to_thread(self.service.cancel, self.owner)
+        if running:
+            return "Отмена запрошена…"
+        return "Текущая задача отменена. Уже применённые правки сохранены."
 
     async def _reply_error(self, message, exc: Exception, on_error):
         if on_error is not None:
@@ -124,7 +139,7 @@ class TelegramUI:
 
         Progress events are relayed from the worker thread into the bot event
         loop through an asyncio.Queue; the handler itself never waits for the
-        model, so /status and /cancel stay responsive.
+        model, so /cancel stays responsive.
         """
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue()
@@ -167,29 +182,41 @@ class TelegramUI:
         on_error=None,
     ):
         status_message = None
-        last_text = None
+        base_text = None
+        last_shown = None
+
+        async def show_status(text: str):
+            nonlocal status_message, last_shown
+            shown = self._with_elapsed(text, job.started)
+            if shown == last_shown:
+                return
+            last_shown = shown
+            if status_message is None:
+                with suppress(Exception):
+                    status_message = await message.reply_text(
+                        shown, reply_markup=self._progress_keyboard()
+                    )
+            else:
+                await self._edit_status(
+                    status_message, shown, reply_markup=self._progress_keyboard()
+                )
+
         try:
             while True:
-                update = await queue.get()
+                try:
+                    update = await asyncio.wait_for(queue.get(), timeout=PROGRESS_REFRESH_SECONDS)
+                except TimeoutError:
+                    if base_text:
+                        await show_status(base_text)
+                    continue
                 if update is sentinel:
                     break
                 text = str(update.get("message") or "").strip()
-                if not text or text == last_text:
+                if not text or text == base_text:
                     continue
-                last_text = text
-                if status_message is None:
-                    with suppress(Exception):
-                        status_message = await message.reply_text(text)
-                else:
-                    await self._edit_status(status_message, text)
+                base_text = text
+                await show_status(base_text)
             await asyncio.to_thread(job.done.wait)
-            if status_message is not None:
-                final = (
-                    self._final_status(job.result)
-                    if job.error is None and job.result is not None
-                    else "Остановлено."
-                )
-                await self._edit_status(status_message, final)
             if job.error is not None:
                 if isinstance(job.error, AgentError):
                     await self._reply_error(message, job.error, on_error)
@@ -207,9 +234,13 @@ class TelegramUI:
                 return
             try:
                 if on_success is not None:
-                    await on_success(job.result)
+                    consumed = await on_success(job.result, status_message)
                 else:
-                    await self.show_result(message, job.result)
+                    consumed = await self.show_result(
+                        message, job.result, status_message=status_message
+                    )
+                if consumed:
+                    status_message = None
             except AgentError as exc:
                 await self._reply_error(message, exc, on_error)
             except Exception as exc:
@@ -221,6 +252,10 @@ class TelegramUI:
             logging.getLogger(__name__).error("Background watcher failed: %s", type(exc).__name__)
             with suppress(Exception):
                 await message.reply_text("Ошибка фоновой задачи. Проверьте /pending.")
+        finally:
+            if status_message is not None:
+                with suppress(Exception):
+                    await status_message.delete()
 
     async def guard(self, update: Update) -> bool:
         if authorized(update, self.owner):
@@ -270,9 +305,29 @@ class TelegramUI:
                 item["id"], self.owner, shown.chat_id, shown.message_id
             )
 
-    async def show_result(self, message, result: dict, *, announce: bool = True):
+    async def _send_answer(self, message, body: str, status_message=None) -> bool:
+        chunks = _text_chunks(body)
+        if status_message is not None and chunks:
+            try:
+                await status_message.edit_text(chunks[0], reply_markup=InlineKeyboardMarkup([]))
+            except Exception:
+                pass
+            else:
+                for chunk in chunks[1:]:
+                    await message.reply_text(chunk, do_quote=False)
+                return True
+        for chunk in chunks:
+            await message.reply_text(chunk, do_quote=False)
+        return False
+
+    async def show_result(
+        self, message, result: dict, *, announce: bool = True, status_message=None
+    ) -> bool:
+        consumed = False
         if announce:
-            await send_text(message, result["answer"])
+            consumed = await self._send_answer(
+                message, result["answer"], status_message=status_message
+            )
         for item in result["proposals"]:
             # Do not send a second copy of a diff that is already bound to a
             # Telegram message. /pending still re-sends it explicitly.
@@ -283,6 +338,7 @@ class TelegramUI:
             if item.get("message_id"):
                 continue
             await self.show_memory_proposal(message, item)
+        return consumed
 
     async def _send_lines(self, message, body: str, filename: str):
         if len(body) <= 3500:
@@ -296,7 +352,7 @@ class TelegramUI:
     async def revise(self, message, context, item: dict, instruction: str):
         await context.bot.send_chat_action(message.chat_id, ChatAction.TYPING)
 
-        async def on_success(result):
+        async def on_success(result, status_message=None):
             if result["old_message_id"] is not None:
                 with suppress(Exception):
                     await context.bot.edit_message_caption(
@@ -310,8 +366,11 @@ class TelegramUI:
                         message_id=result["old_message_id"],
                         reply_markup=None,
                     )
-            await send_text(message, result["answer"])
+            consumed = await self._send_answer(
+                message, result["answer"], status_message=status_message
+            )
             await self.show_proposal(message, result["proposal"])
+            return consumed
 
         self._schedule_job(
             message,
@@ -330,30 +389,6 @@ class TelegramUI:
         try:
             if name in {"/start", "/help"}:
                 await send_text(message, HELP)
-            elif name == "/status":
-                info = await asyncio.to_thread(self.service.status, self.owner)
-                lines = [
-                    f"Версия {info['version']}, uptime {info['uptime_seconds']:.0f} с, "
-                    f"модель {info['model']}."
-                ]
-                active = info.get("active_task")
-                if active:
-                    lines.append(
-                        f"Выполняется задача: {active['message']} "
-                        f"({active['elapsed_seconds']:.1f} с)."
-                    )
-                    lines.append(
-                        "Отмена запрошена…" if active["cancel_requested"] else "/cancel — отменить."
-                    )
-                else:
-                    db = "ok" if info["database_ok"] else "недоступна"
-                    lines.append(f"Состояние: ожидание. БД: {db}.")
-                    lines.append(
-                        f"Предложений diff: {info['pending_proposals']}, "
-                        f"памяти: {info['pending_memory']}, "
-                        f"предпочтений: {info['preferences']}."
-                    )
-                await send_text(message, "\n".join(lines))
             elif name == "/pending":
                 self._require_idle_background()
                 with self.service.lock:
@@ -363,13 +398,7 @@ class TelegramUI:
                 for item in items:
                     await self.show_proposal(message, item)
             elif name == "/cancel":
-                running = await asyncio.to_thread(self.service.cancel, self.owner)
-                if running:
-                    await message.reply_text("Отмена запрошена…")
-                else:
-                    await message.reply_text(
-                        "Текущая задача отменена. Уже применённые правки сохранены."
-                    )
+                await message.reply_text(await self._cancel_text())
             elif name == "/retry":
                 self._require_idle_background()
                 self._schedule_job(
@@ -521,9 +550,9 @@ class TelegramUI:
                 if parsed.errors:
                     lines.append("Ошибки: " + "; ".join(parsed.errors[:3]))
                 await send_text(message, "\n".join(lines))
-            elif name in {"/rename", "/move"}:
+            elif name == "/move":
                 if len(context.args) != 2:
-                    raise AgentError(f"Используйте {name} <старый путь.md> <новый путь.md>.")
+                    raise AgentError("Используйте /move <старый путь.md> <новый путь.md>.")
                 self._require_idle_background()
                 old_path = context.args[0].removeprefix("note:")
                 new_path = context.args[1].removeprefix("note:")
@@ -638,6 +667,13 @@ class TelegramUI:
         if not await self.guard(update):
             return
         query = update.callback_query
+        data = query.data or ""
+        if data == "cancel":
+            await query.answer()
+            text = await self._cancel_text()
+            if query.message and hasattr(query.message, "reply_text"):
+                await query.message.reply_text(text)
+            return
         if self.service.task_status(self.owner):
             await query.answer(
                 "Задача уже выполняется. Дождитесь завершения или /cancel.",
@@ -645,7 +681,7 @@ class TelegramUI:
             )
             return
         await query.answer()
-        action, _, pid = (query.data or "").partition(":")
+        action, _, pid = data.partition(":")
         if not query.message or not hasattr(query.message, "reply_text"):
             return
         message = query.message
@@ -678,7 +714,7 @@ class TelegramUI:
                     await query.edit_message_reply_markup(reply_markup=None)
             return
 
-        async def on_success(result):
+        async def on_success(result, status_message=None):
             with suppress(Exception):
                 await query.edit_message_reply_markup(reply_markup=None)
             outcome = next(
@@ -706,7 +742,12 @@ class TelegramUI:
                 and outcome["status"] in {"applied", "rejected", "rolled_back"}
                 and not outcome.get("error")
             )
-            await self.show_result(message, result, announce=not quiet)
+            consumed = await self.show_result(
+                message,
+                result,
+                announce=not quiet,
+                status_message=status_message,
+            )
             for outcome in result["outcomes"]:
                 if (
                     outcome["id"] == pid
@@ -714,6 +755,7 @@ class TelegramUI:
                     and outcome.get("kind") == "edit"
                 ):
                     await message.reply_text(f"Откат: /rollback {pid}")
+            return consumed
 
         async def on_error(exc):
             await message.reply_text(str(exc))
@@ -766,7 +808,6 @@ def build_application(service: Service) -> Application:
     for name in (
         "start",
         "help",
-        "status",
         "pending",
         "new",
         "cancel",
@@ -780,7 +821,6 @@ def build_application(service: Service) -> Application:
         "links",
         "backlinks",
         "meta",
-        "rename",
         "move",
         "remember",
         "memory",
@@ -789,7 +829,10 @@ def build_application(service: Service) -> Application:
     ):
         app.add_handler(CommandHandler(name, ui.command))
     app.add_handler(
-        CallbackQueryHandler(ui.callback, pattern=r"^(yes|no|mem_yes|mem_no):[a-f0-9]{32}$")
+        CallbackQueryHandler(
+            ui.callback,
+            pattern=r"^(?:(?:yes|no|mem_yes|mem_no):[a-f0-9]{32}|cancel)$",
+        )
     )
     app.add_handler(
         MessageHandler((filters.TEXT & ~filters.COMMAND) | filters.Document.ALL, ui.message)

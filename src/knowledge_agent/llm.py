@@ -1,8 +1,10 @@
+import json
 from typing import Protocol
 
 from openai import OpenAI
 
 from .config import Settings
+from .models import AgentError
 from .runtime import TaskAborted, current_control
 from .telemetry import Telemetry
 
@@ -12,17 +14,48 @@ class Model(Protocol):
 
     def summarize(self, summary: str, turns: list[dict]) -> str: ...
 
-    def revise(self, draft: str, instruction: str, path: str = "") -> str: ...
+    def revise(
+        self,
+        draft: str,
+        instruction: str,
+        path: str = "",
+        *,
+        allow_path_change: bool = False,
+    ) -> dict | str: ...
 
 
 REVISE_PROMPT = """Ты редактируешь черновик Markdown-заметки, который ещё не записан в базу.
-Примени инструкцию пользователя только к этому черновику. Верни полный новый текст
-заметки, без пояснений и без обёртки ```.
-Сохрани frontmatter, wikilinks [[...]], раздел «Источники дополнения» и проверенные
-факты, если пользователь не просил их изменить. Не добавляй новые факты и источники,
-которых не было, и не придумывай содержание. Новые разделы допустимы только по
-прямой просьбе пользователя. Не меняй путь и не создавай файл.
+Примени инструкцию пользователя только к этому черновику.
+Верни строго JSON-объект без пояснений и без обёртки ```:
+{"draft": "полный новый текст заметки", "path": "относительный путь .md"}
+Правила:
+- draft — полный новый текст заметки. Сохрани frontmatter, wikilinks [[...]], раздел
+  «Источники дополнения» и проверенные факты, если пользователь не просил их изменить.
+  Не добавляй новые факты и источники, которых не было, и не придумывай содержание.
+  Новые разделы допустимы только по прямой просьбе пользователя.
+- path — если allow_path_change=true и пользователь явно просит изменить папку, путь
+  или имя новой заметки, верни новый относительный путь .md; иначе повтори path из
+  входных данных. Для существующей заметки путь менять нельзя.
+- Не создавай файл.
 """
+
+
+def _parse_revision_response(content: str, current_path: str) -> dict:
+    text = content.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 2 and lines[0].startswith("```") and lines[-1].strip() == "```":
+            text = "\n".join(lines[1:-1]).strip()
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return {"draft": content, "path": current_path}
+    if not isinstance(payload, dict) or not isinstance(payload.get("draft"), str):
+        raise AgentError("Ревизия вернула неожиданный формат ответа.")
+    path = payload.get("path")
+    if not isinstance(path, str) or not path.strip():
+        path = current_path
+    return {"draft": payload["draft"], "path": path.strip()}
 
 
 class APIModel:
@@ -90,8 +123,6 @@ class APIModel:
         return response.choices[0].message.model_dump(exclude_none=True)
 
     def summarize(self, summary: str, turns: list[dict]) -> str:
-        import json
-
         response = self._create(
             "memory.summary",
             max_completion_tokens=600,
@@ -115,9 +146,14 @@ class APIModel:
         )
         return (response.choices[0].message.content or "")[:2000]
 
-    def revise(self, draft: str, instruction: str, path: str = "") -> str:
-        import json
-
+    def revise(
+        self,
+        draft: str,
+        instruction: str,
+        path: str = "",
+        *,
+        allow_path_change: bool = False,
+    ) -> dict:
         response = self._create(
             "agent.revise",
             max_completion_tokens=8000,
@@ -126,10 +162,15 @@ class APIModel:
                 {
                     "role": "user",
                     "content": json.dumps(
-                        {"path": path, "draft": draft, "instruction": instruction},
+                        {
+                            "path": path,
+                            "allow_path_change": allow_path_change,
+                            "draft": draft,
+                            "instruction": instruction,
+                        },
                         ensure_ascii=False,
                     ),
                 },
             ],
         )
-        return response.choices[0].message.content or ""
+        return _parse_revision_response(response.choices[0].message.content or "", path)

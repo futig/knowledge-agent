@@ -13,7 +13,6 @@ from dataclasses import dataclass, field
 from filelock import FileLock, Timeout
 from langchain_core.messages import AIMessage, HumanMessage
 
-from . import __version__
 from .agent import Agent
 from .config import Settings
 from .llm import APIModel, Model
@@ -50,9 +49,28 @@ def _clean_revision(text: str) -> str:
     return value.rstrip() + "\n"
 
 
+def _parse_revision(raw, current_path: str) -> tuple[str, str]:
+    if isinstance(raw, str):
+        return current_path, raw
+    if isinstance(raw, dict):
+        draft = raw.get("draft")
+        path = raw.get("path")
+        if not isinstance(draft, str):
+            raise AgentError("Не удалось разобрать ответ ревизии.")
+        if path is None:
+            path = current_path
+        if not isinstance(path, str) or not path.strip():
+            path = current_path
+        return path.strip(), draft
+    raise AgentError("Не удалось разобрать ответ ревизии.")
+
+
 class Service:
     def __init__(self, settings: Settings, model: Model | None = None):
         self.settings = settings
+        self._closed = False
+        self._cleanup_stop = threading.Event()
+        self._cleanup_thread: threading.Thread | None = None
         settings.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(settings.state_dir, 0o700)
         self.process_lock = FileLock(settings.state_dir / "agent.lock")
@@ -63,7 +81,6 @@ class Service:
         self.lock = threading.RLock()
         self._state_lock = threading.Lock()
         self._active: dict[int, BackgroundJob] = {}
-        self.started_at = time.monotonic()
         try:
             self.store = Store(settings.state_dir / "state.sqlite3")
             cleaned = self.store.cleanup(settings.retention_days)
@@ -88,14 +105,38 @@ class Service:
                 self.checkpoints,
                 settings.max_tool_rounds,
             )
+            self._start_cleanup_thread()
         except BaseException:
             self.close()
             raise
+
+    def _start_cleanup_thread(self):
+        interval = self.settings.retention_cleanup_interval_seconds
+        if interval <= 0:
+            return
+        self._cleanup_thread = threading.Thread(
+            target=self._cleanup_loop,
+            args=(interval,),
+            name="knowledge-agent-retention",
+            daemon=True,
+        )
+        self._cleanup_thread.start()
+
+    def _cleanup_loop(self, interval: float):
+        while not self._cleanup_stop.wait(interval):
+            if self._closed:
+                return
+            try:
+                self.cleanup_retention()
+            except Exception as exc:
+                if not self._closed:
+                    log_event(LOG, "retention_cleanup_error", error_type=type(exc).__name__)
 
     def close(self):
         if getattr(self, "_closed", False):
             return
         self._closed = True
+        self._cleanup_stop.set()
         try:
             with self._state_lock:
                 jobs = list(self._active.values())
@@ -107,6 +148,9 @@ class Service:
                 if job.done.wait(timeout=remaining):
                     continue
                 log_event(LOG, "shutdown_job_timeout", kind=job.kind)
+            cleanup_thread = self._cleanup_thread
+            if cleanup_thread is not None and cleanup_thread is not threading.current_thread():
+                cleanup_thread.join(timeout=2.0)
             for name in ("model", "telemetry", "vault", "store", "checkpoints"):
                 value = getattr(self, name, None)
                 if value is not None and hasattr(value, "close"):
@@ -142,7 +186,7 @@ class Service:
         """
         with self._state_lock:
             if owner in self._active:
-                raise AgentError("Задача уже выполняется. /status — прогресс, /cancel — отменить.")
+                raise AgentError("Задача уже выполняется. Дождитесь завершения или /cancel.")
             holder: dict = {}
 
             def progress(update):
@@ -204,31 +248,6 @@ class Service:
                 "elapsed_seconds": max(0.0, time.monotonic() - job.started),
                 "cancel_requested": job.control.cancel_requested,
             }
-
-    def status(self, owner: int) -> dict:
-        active = self.task_status(owner)
-        info = {
-            "version": __version__,
-            "uptime_seconds": round(max(0.0, time.monotonic() - self.started_at), 1),
-            "model": self.settings.llm_model,
-            "active_task": active,
-        }
-        if active is not None:
-            return info
-        with self.lock:
-            try:
-                database_ok = self.store.db.execute("SELECT 1").fetchone() is not None
-            except sqlite3.Error:
-                database_ok = False
-            info.update(
-                {
-                    "database_ok": database_ok,
-                    "pending_proposals": len(self.pending(owner)),
-                    "pending_memory": len(self.store.pending_memory_proposals(owner)),
-                    "preferences": len(self.store.preferences(owner)),
-                }
-            )
-        return info
 
     def cleanup_retention(self) -> dict:
         with self.lock:
@@ -534,7 +553,12 @@ class Service:
                         metadata={"request_id": item["request_id"], "proposal_id": pid},
                     ) as span:
                         try:
-                            raw = self.model.revise(item["after_text"], instruction, item["path"])
+                            raw = self.model.revise(
+                                item["after_text"],
+                                instruction,
+                                item["path"],
+                                allow_path_change=item["before_text"] is None,
+                            )
                         except Exception as exc:
                             self.telemetry.event(
                                 item["request_id"],
@@ -546,7 +570,8 @@ class Service:
                             ) from exc
                         active_control.check()
                         check_usage(getattr(self.model, "usage", None))
-                        revised = _clean_revision(raw)
+                        revised_path, draft = _parse_revision(raw, item["path"])
+                        revised = _clean_revision(draft)
                         if (
                             "Источники дополнения:" in item["after_text"]
                             and "Источники дополнения:" not in revised
@@ -554,7 +579,7 @@ class Service:
                             raise AgentError(
                                 "Ревизия потеряла блок источников; попробуйте ещё раз."
                             )
-                        updated = self.proposals.revise(pid, owner, revised)
+                        updated = self.proposals.revise(pid, owner, revised, path=revised_path)
                         span.update(output=updated["after_text"], metadata={"proposal_id": pid})
             except TaskAborted as exc:
                 self.telemetry.event(item["request_id"], "request_aborted", error_type=exc.reason)

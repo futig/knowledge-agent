@@ -55,8 +55,15 @@ class ScriptedModel:
     def summarize(self, summary, turns):
         return "Пользователь изучает RAG; нужно уточнить открытый вопрос."
 
-    def revise(self, draft, instruction, path=""):
-        self.revisions.append({"draft": draft, "instruction": instruction, "path": path})
+    def revise(self, draft, instruction, path="", *, allow_path_change=False):
+        self.revisions.append(
+            {
+                "draft": draft,
+                "instruction": instruction,
+                "path": path,
+                "allow_path_change": allow_path_change,
+            }
+        )
         if self.revision is None:
             raise AssertionError("Unexpected revision call")
         return self.revision

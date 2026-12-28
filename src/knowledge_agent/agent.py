@@ -1,4 +1,5 @@
 import json
+import random
 import sqlite3
 from typing import Annotated, TypedDict
 
@@ -36,7 +37,7 @@ Search_notes возвращает только 8 лучших совпадени
 Если просят показать содержимое файла, ответь: «Используйте /note <путь>».
 Для тегов используй /tags или /tag <тег>, для метаданных — /meta <путь>,
 для исходящих ссылок — /links <путь>, для обратных — /backlinks <путь>.
-Для переименования или перемещения заметки ответь: «Используйте /rename <старый путь> <новый путь>».
+Для переименования или перемещения заметки ответь: «Используйте /move <старый путь> <новый путь>».
 Для сохранения предпочтения используй /remember <текст> (или инструмент propose_preference
 для предложения с подтверждением пользователя), для просмотра памяти — /memory,
 удаления — /forget <ID>.
@@ -285,8 +286,24 @@ class Agent:
                     *messages,
                     {"role": "system", "content": self._budget_note(remaining)},
                 ]
+            phrase = random.choice(
+                (
+                    "Думаю",
+                    "Изучаю материал",
+                    "Ищу по заметкам",
+                    "Проверяю факты",
+                    "Сопоставляю заметки",
+                    "Разбираюсь в вопросе",
+                )
+            )
+            searches, reads = self._progress_counts(state["messages"])
+            parts = [f"мыслей: {state['rounds'] + 1}"]
+            if searches:
+                parts.append(f"поисков: {searches}")
+            if reads:
+                parts.append(f"чтений: {reads}")
             report_progress(
-                f"Раунд {state['rounds'] + 1} из {self.max_rounds}: думаю…",
+                f"{phrase}… ({' · '.join(parts)})",
                 stage="model",
                 round=state["rounds"] + 1,
             )
@@ -324,25 +341,18 @@ class Agent:
         }, ev
 
     @staticmethod
-    def _tool_progress(name: str, raw_arguments: str) -> str:
-        labels = {
-            "search_notes": "Ищу по заметкам…",
-            "read_note": "Читаю заметку",
-            "read_material": "Читаю материал",
-            "prepare_change": "Готовлю предложение",
-            "prepare_patch": "Готовлю правку",
-            "finish_answer": "Формирую ответ…",
-        }
-        text = labels.get(name, "Выполняю действие…")
-        if name in {"read_note", "read_material", "prepare_change", "prepare_patch"}:
-            try:
-                args = json.loads(raw_arguments)
-                path = args.get("path") if isinstance(args, dict) else None
-            except (json.JSONDecodeError, TypeError):
-                path = None
-            if isinstance(path, str) and path.strip():
-                text += f": {' '.join(path.split())[:80]}…"
-        return text
+    def _progress_counts(messages: list[dict]) -> tuple[int, int]:
+        searches = reads = 0
+        for message in messages:
+            if message.get("role") != "assistant":
+                continue
+            for call in message.get("tool_calls", []):
+                name = call.get("function", {}).get("name", "")
+                if name == "search_notes":
+                    searches += 1
+                elif name in {"read_note", "read_material"}:
+                    reads += 1
+        return searches, reads
 
     def _tools(self, state: State):
         check_control()
@@ -367,12 +377,6 @@ class Agent:
                 if len(arguments) > 25000:
                     raise AgentError("Аргументы инструмента слишком велики.")
                 check_control()
-                report_progress(
-                    self._tool_progress(name, arguments),
-                    stage="tool",
-                    tool=name,
-                    round=state["rounds"],
-                )
                 registry = build_tools(self, state, call["id"])
                 selected = registry.get(name)
                 if selected is None:

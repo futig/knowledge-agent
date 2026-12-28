@@ -1,21 +1,19 @@
-import asyncio
 import json
 import logging
 import sqlite3
 import threading
 import time
 from io import StringIO
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 
+from knowledge_agent.config import Settings
 from knowledge_agent.logs import JsonFormatter, log_event
 from knowledge_agent.models import AgentError
+from knowledge_agent.service import Service
 from knowledge_agent.storage import Store
-from knowledge_agent.telegram_app import TelegramUI
 
-from .conftest import finish
+from .conftest import ScriptedModel, finish
 
 
 def test_json_formatter_keeps_safe_fields_and_masks_content(caplog):
@@ -63,22 +61,6 @@ def test_service_logs_request_lifecycle_without_content(env, caplog):
     assert finished.fields["waiting"] is False
     assert finished.fields["proposals"] == 0
     assert "секретный вопрос" not in str([r.fields for r in records])
-
-
-def test_service_status_reports_health_and_memory_counts(env):
-    service, _, _ = env
-    info = service.status(42)
-    assert info["version"] == "0.3.0"
-    assert info["uptime_seconds"] >= 0
-    assert info["model"] == service.settings.llm_model
-    assert info["active_task"] is None
-    assert info["database_ok"] is True
-    assert info["pending_proposals"] == 0
-    assert info["pending_memory"] == 0
-    assert info["preferences"] == 0
-    service.remember(42, "Правило для статуса.")
-    info = service.status(42)
-    assert info["preferences"] == 1
 
 
 def test_migrations_upgrade_legacy_schema(tmp_path):
@@ -210,27 +192,38 @@ def test_retention_cleanup_removes_only_expired_terminal_rows(env):
     assert memory == {"old_mem_pending", "new_mem_applied"}
 
 
-def test_telegram_status_reports_version_health_and_counts(env):
-    service, _, _ = env
-    service.remember(42, "Правило для /status.")
-    message = SimpleNamespace(
-        reply_text=AsyncMock(),
-        reply_document=AsyncMock(),
-        chat_id=42,
-        text="/status",
+def test_periodic_retention_cleanup_runs_in_background(tmp_path):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    settings = Settings(
+        _env_file=None,
+        vault_path=vault,
+        state_dir=tmp_path / "state",
+        allowed_user_id=42,
+        telegram_bot_token="123:test-token",
+        retention_cleanup_interval_seconds=0.05,
     )
-    event = SimpleNamespace(
-        effective_user=SimpleNamespace(id=42),
-        effective_chat=SimpleNamespace(type="private"),
-        effective_message=message,
-        callback_query=None,
-    )
-    asyncio.run(TelegramUI(service).command(event, SimpleNamespace(args=[])))
-    text = message.reply_text.call_args.args[0]
-    assert "Версия 0.3.0" in text
-    assert "БД: ok" in text
-    assert "Предложений diff: 0" in text
-    assert "предпочтений: 1" in text
+    service = Service(settings, ScriptedModel())
+    try:
+        old = time.time() - 40 * 86400
+        with service.store.db:
+            service.store.db.execute(
+                "INSERT INTO materials VALUES ('oldmat',42,'old.txt','body',?)", (old,)
+            )
+        deadline = time.monotonic() + 3
+        remaining = 1
+        while time.monotonic() < deadline:
+            remaining = service.store.db.execute(
+                "SELECT count(*) FROM materials WHERE id='oldmat'"
+            ).fetchone()[0]
+            if remaining == 0:
+                break
+            time.sleep(0.02)
+        assert remaining == 0
+    finally:
+        service.close()
+    assert service._cleanup_thread is not None
+    assert not service._cleanup_thread.is_alive()
 
 
 def test_close_cancels_and_waits_for_background_job(env):
