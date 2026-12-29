@@ -143,6 +143,7 @@ Python-приложение для одного пользователя и од
 
 Документация: [docs/README.md](docs/README.md) — индекс разделов.
 Архитектура: [docs/architecture.md](docs/architecture.md).
+Безопасность и guard'ы: [docs/security.md](docs/security.md).
 Поиск BM25: [docs/search.md](docs/search.md).
 Метрики: [docs/metrics.md](docs/metrics.md).
 Тестирование и результаты: [TESTING.md](TESTING.md).

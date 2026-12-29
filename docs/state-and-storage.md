@@ -120,6 +120,7 @@ memory_proposals; миграция 6 добавляет `action`/`preference_id`
 ## Связанные документы
 
 - [architecture.md](architecture.md)
+- [security.md](security.md) — guard'ы, приватность и границы гарантий.
 - [editing-and-approval.md](editing-and-approval.md)
 - [bot-commands.md](bot-commands.md)
 - [prompts-and-output.md](prompts-and-output.md)

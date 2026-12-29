@@ -174,6 +174,10 @@ def test_proposals_reject_invalid_frontmatter_fences_and_link_targets(env):
     with pytest.raises(AgentError, match="пустой wikilink"):
         service.proposals.create(ProposalArgs(**bad_args), 42, "bad-3", evidence)
 
+    bad_args["content"] = "# Bad\n\nТекст с `незакрытым кодом\n"
+    with pytest.raises(AgentError, match="inline-код"):
+        service.proposals.create(ProposalArgs(**bad_args), 42, "bad-4", evidence)
+
     good_args = {
         **bad_args,
         "path": "Good.md",

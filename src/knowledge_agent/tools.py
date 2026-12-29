@@ -1,6 +1,5 @@
 """Decorated model-facing tools. Closures bind trusted services/state, not LLM arguments."""
 
-import re
 import time
 import uuid
 from typing import Annotated
@@ -18,28 +17,9 @@ from .models import (
     ProposalArgs,
     SourceRef,
 )
+from .notes import markdown_code_errors
 from .storage import MAX_PREFERENCE_CHARS, MAX_PREFERENCES
 from .vault import digest
-
-_FENCE_START = re.compile(r"^\s*(`{3,}|~{3,})")
-
-
-def _markdown_errors(text: str) -> list[str]:
-    fence = None
-    for line in text.splitlines():
-        match = _FENCE_START.match(line)
-        if match:
-            marker = match.group(1)
-            if fence is None:
-                fence = marker
-            elif marker[0] == fence[0] and len(marker) >= len(fence):
-                fence = None
-            continue
-        if fence is None and line.count("`") % 2:
-            return ["незакрытый inline-код (`)"]
-    if fence is not None:
-        return ["незакрытый блок кода"]
-    return []
 
 
 def _strict(input_schema) -> None:
@@ -356,7 +336,7 @@ def build_tools(agent=None, state=None, call_id: str = ""):
         text = answer.strip()
         if not text:
             raise AgentError("Пустой ответ.")
-        problems = _markdown_errors(text)
+        problems = markdown_code_errors(text)
         if problems:
             raise AgentError(
                 "Ответ обрезан или содержит незакрытую разметку: "

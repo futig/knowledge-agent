@@ -1,8 +1,9 @@
 # Команды и интерфейс Telegram
 
 Бот отвечает только владельцу (`ALLOWED_USER_ID`) в приватном чате. Другие
-пользователи и группы получают отказ. Тексты заметок и diff отправляются в Telegram,
-поэтому не стоит использовать бота в недоверенном окружении.
+пользователи и группы получают отказ; доступ и остальные guard'ы —
+[security.md](security.md). Тексты заметок и diff отправляются в Telegram, поэтому не
+стоит использовать бота в недоверенном окружении.
 
 ## Входящие сообщения
 
@@ -97,6 +98,7 @@
 ## Связанные документы
 
 - [architecture.md](architecture.md) — общая схема.
+- [security.md](security.md) — доступ, подтверждения, guard'ы и границы гарантий.
 - [editing-and-approval.md](editing-and-approval.md) — diff, ревизия, откат, `/move`.
 - [prompts-and-output.md](prompts-and-output.md) — формат ответа и Rich Markdown.
 - [state-and-storage.md](state-and-storage.md) — retention, материалы, память.

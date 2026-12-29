@@ -140,6 +140,7 @@ finish_answer(
 ## Связанные документы
 
 - [architecture.md](architecture.md)
+- [security.md](security.md) — guard'ы, проверка источников и границы гарантий.
 - [tools.md](tools.md)
 - [search.md](search.md)
 - [editing-and-approval.md](editing-and-approval.md)

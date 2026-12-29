@@ -166,21 +166,28 @@ def parse_note(text: str) -> ParsedNote:
     )
 
 
-def validate_note(text: str) -> list[str]:
-    parsed = parse_note(text)
-    errors = list(parsed.errors)
+def markdown_code_errors(text: str) -> list[str]:
     fence = None
+    errors: list[str] = []
     for line in text.splitlines():
         marker = _FENCE_RE.match(line)
-        if not marker:
+        if marker:
+            value = marker.group(1)
+            if fence is None:
+                fence = value
+            elif value[0] == fence[0] and len(value) >= len(fence):
+                fence = None
             continue
-        value = marker.group(1)
-        if fence is None:
-            fence = value
-        elif value[0] == fence[0] and len(value) >= len(fence):
-            fence = None
+        if fence is None and line.count("`") % 2:
+            errors.append("Незакрытый inline-код (`).")
     if fence is not None:
         errors.append("Незакрытый блок кода (``` или ~~~).")
+    return list(dict.fromkeys(errors))
+
+
+def validate_note(text: str) -> list[str]:
+    parsed = parse_note(text)
+    errors = [*parsed.errors, *markdown_code_errors(text)]
     return list(dict.fromkeys(errors))
 
 

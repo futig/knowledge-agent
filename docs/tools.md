@@ -90,3 +90,10 @@
 - Перечисления файлов/тегов/ссылок: для этого есть детерминированные команды Telegram
   (`/notes`, `/note`, `/tags`, `/tag`, `/links`, `/backlinks`, `/meta`), см.
   [bot-commands.md](bot-commands.md).
+
+## Связанные документы
+
+- [security.md](security.md) — guard'ы, валидация и границы гарантий.
+- [prompts-and-output.md](prompts-and-output.md) — промпты и формат ответа.
+- [editing-and-approval.md](editing-and-approval.md) — применение diff, ревизия, откат.
+- [search.md](search.md) — алгоритм `search_notes`.
