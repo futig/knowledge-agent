@@ -128,8 +128,7 @@ def test_empty_file_can_be_read_and_patched_with_external_source(env):
         (
             "finish_answer",
             {
-                "conclusion": "Подготовлено.",
-                "points": ["Пункт один.", "Пункт два."],
+                "answer": "Подготовлено предложение по заметке.",
                 "sources": [{"source_id": "note:RAG.md"}],
                 "insufficient_evidence": False,
                 "clarification": False,

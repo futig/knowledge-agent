@@ -19,7 +19,7 @@ from .llm import APIModel, Model
 from .logs import log_event
 from .models import AgentError
 from .proposals import Proposals
-from .runtime import TaskAborted, TaskControl, check_usage, report_progress, use_control
+from .runtime import TaskAborted, TaskControl, report_progress, use_control
 from .storage import MAX_PREFERENCE_CHARS, MAX_PREFERENCES, Store
 from .telemetry import Telemetry
 from .vault import Vault, digest
@@ -161,7 +161,6 @@ class Service:
     def _new_control(self, on_progress=None) -> TaskControl:
         return TaskControl(
             timeout_seconds=self.settings.request_timeout_seconds,
-            max_tokens=self.settings.max_request_tokens,
             on_progress=on_progress,
         )
 
@@ -181,8 +180,7 @@ class Service:
         """Run a blocking Service operation in a daemon thread.
 
         ``target(control)`` must pass ``control`` to a Service method so it can
-        observe cancellation, deadline and token budget. Only one job per owner
-        may run at a time.
+        observe cancellation and deadline. Only one job per owner may run at a time.
         """
         with self._state_lock:
             if owner in self._active:
@@ -264,11 +262,6 @@ class Service:
                 f"Задача остановлена: превышен лимит времени "
                 f"({self.settings.request_timeout_seconds} с). Отправьте запрос заново."
             )
-        if reason == "token_budget":
-            return (
-                f"Задача остановлена: превышен лимит токенов "
-                f"({self.settings.max_request_tokens}). Отправьте запрос заново."
-            )
         return "Задача остановлена."
 
     def _aborted_revision_error(self, reason: str) -> str:
@@ -276,8 +269,6 @@ class Service:
             return "Обновление черновика отменено."
         if reason == "timeout":
             return "Обновление черновика остановлено: превышен лимит времени."
-        if reason == "token_budget":
-            return "Обновление черновика остановлено: превышен лимит токенов."
         return "Обновление черновика остановлено."
 
     def _finalize_aborted(self, owner: int, rid: str, reason: str) -> None:
@@ -569,16 +560,8 @@ class Service:
                                 "Не удалось обновить черновик. Попробуйте ещё раз."
                             ) from exc
                         active_control.check()
-                        check_usage(getattr(self.model, "usage", None))
                         revised_path, draft = _parse_revision(raw, item["path"])
                         revised = _clean_revision(draft)
-                        if (
-                            "Источники дополнения:" in item["after_text"]
-                            and "Источники дополнения:" not in revised
-                        ):
-                            raise AgentError(
-                                "Ревизия потеряла блок источников; попробуйте ещё раз."
-                            )
                         updated = self.proposals.revise(pid, owner, revised, path=revised_path)
                         span.update(output=updated["after_text"], metadata={"proposal_id": pid})
             except TaskAborted as exc:

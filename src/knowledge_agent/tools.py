@@ -289,10 +289,7 @@ def build_tools(agent=None, state=None, call_id: str = ""):
 
     @tool(parse_docstring=True)
     def finish_answer(
-        conclusion: Annotated[str, Field(min_length=1, max_length=800)],
-        points: Annotated[
-            list[Annotated[str, Field(min_length=1, max_length=500)]], Field(max_length=7)
-        ],
+        answer: Annotated[str, Field(min_length=1, max_length=8000)],
         sources: Annotated[list[SourceRef], Field(max_length=20)],
         insufficient_evidence: bool,
         clarification: bool,
@@ -300,8 +297,7 @@ def build_tools(agent=None, state=None, call_id: str = ""):
         """Завершить исследование с проверенными источниками или признанием нехватки сведений.
 
         Args:
-            conclusion: Короткий ответ по существу вопроса; не описание заметки.
-            points: 3–7 конкретных фактов; каждый станет отдельным пунктом "- ".
+            answer: Полный Markdown-ответ по правилам формата, без раздела «Источники».
             sources: Реально прочитанные source_id, по одному на файл; диапазоны строк не нужны.
             insufficient_evidence: В базе недостаточно сведений для ответа.
             clarification: Нужен уточняющий вопрос или действие пользователя.
@@ -341,14 +337,15 @@ def build_tools(agent=None, state=None, call_id: str = ""):
                     raise Conflict("Источник ответа изменился; прочитайте его заново.")
         if not unique and not (insufficient_evidence or clarification):
             raise AgentError("Фактическому ответу нужны источники или признание нехватки данных.")
-        clean_points = [point.strip() for point in points if point.strip()]
-        if not clarification and not insufficient_evidence and len(clean_points) < 2:
-            raise AgentError("Для фактического ответа нужно минимум 2 пункта в points.")
-        answer = conclusion.strip()
-        if clean_points:
-            answer += "\n\n" + "\n".join(f"- {point}" for point in clean_points)
-        refs = "\n".join(f"- {source.source_id}" for source in unique)
-        state["answer"] = answer + ("\n\nИсточники:\n" + refs if refs else "")
+        text = answer.strip()
+        if not text:
+            raise AgentError("Пустой ответ.")
+        if unique:
+            refs = "\n".join(
+                f"{index}. `{source.source_id}`" for index, source in enumerate(unique, 1)
+            )
+            text += "\n\n### Источники\n" + refs
+        state["answer"] = text
         state["done"] = True
         return {"status": "finished"}
 

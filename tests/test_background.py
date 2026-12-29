@@ -141,22 +141,6 @@ def test_timeout_aborts_between_steps_and_cleans_graph(env):
     assert not service.snapshot(42).next and not service.pending(42)
 
 
-def test_token_budget_aborts_before_tool_execution(env):
-    service, model, _ = env
-    model.usage = {
-        "api_calls": 1,
-        "input_tokens": 90,
-        "output_tokens": 20,
-        "usage_missing_calls": 0,
-    }
-    model.actions = [("read_note", {"path": "RAG.md", "start_line": 1}), finish()]
-    result = service.ask(42, "Вопрос", control=TaskControl(max_tokens=100))
-    assert result["aborted"] == "token_budget"
-    assert "лимит токенов" in result["answer"]
-    assert len(model.seen) == 1
-    assert not service.snapshot(42).next and not service.pending(42)
-
-
 def test_cancel_during_revision_restores_old_diff_binding(env, native_proposal):
     service, model, _ = env
     pid = native_proposal["id"]
@@ -233,10 +217,8 @@ def test_api_adapter_checks_control_and_bounds_timeout(env):
         with use_control(bounded):
             model.complete([{"role": "user", "content": "RAG"}], [])
         assert 0 < create.call_args.kwargs["timeout"] <= 10
-
-        limited = TaskControl(max_tokens=1)
-        with pytest.raises(TaskAborted, match="token_budget"), use_control(limited):
-            model.complete([{"role": "user", "content": "RAG"}], [])
+        assert model.usage["input_tokens"] == 10
+        assert model.usage["output_tokens"] == 5
     finally:
         model.close()
 
@@ -272,21 +254,24 @@ def test_telegram_keeps_progress_and_cancel_responsive_while_running(env):
     edited = [call.args[0] for call in status_message.edit_text.await_args_list]
     assert any("отменена" in text for text in edited)
     assert any("мыслей: 1" in text for text in sent + edited)
-    assert any(" · " in text and text.rsplit(" · ", 1)[1].endswith(" с") for text in sent + edited)
+    assert any(
+        " · " in line and line.rsplit(" · ", 1)[1].endswith(" с")
+        for text in sent + edited
+        for line in text.splitlines()
+    )
+    assert any("\n" in text for text in edited)
     assert "Отменено." not in edited
     status_message.delete.assert_not_awaited()
 
 
 def test_completed_answer_reuses_status_message_and_sends_tail(env):
     service, model, _ = env
-    points = ["Б" * 500, "В" * 500, "Г" * 500, "Д" * 500]
-    long_answer = "А" * 700 + "\n\n" + "\n".join(f"- {point}" for point in points)
+    long_answer = "А" * 1840
     model.actions = [
         (
             "finish_answer",
             {
-                "conclusion": "А" * 700,
-                "points": points,
+                "answer": long_answer,
                 "sources": [],
                 "insufficient_evidence": True,
                 "clarification": False,
@@ -312,6 +297,7 @@ def test_completed_answer_reuses_status_message_and_sends_tail(env):
 
 def test_progress_accumulates_counters_without_per_tool_flashes(env):
     service, model, _ = env
+    model.usage = {"last_input_tokens": 30500}
     model.actions = [
         ("search_notes", {"terms": ["RAG"]}),
         ("read_note", {"path": "RAG.md", "start_line": 1}),
@@ -329,6 +315,11 @@ def test_progress_accumulates_counters_without_per_tool_flashes(env):
     assert any("мыслей: 1" in text for text in messages)
     assert any("поисков: 1" in text for text in messages)
     assert any("чтений: 1" in text for text in messages)
+    assert any("контекст: ~30.5k токенов" in text for text in messages)
+    assert any(
+        len(text.splitlines()) == 3 and text.splitlines()[1].startswith("мыслей:")
+        for text in messages
+    )
     assert not any("Читаю заметку" in text for text in messages)
 
 

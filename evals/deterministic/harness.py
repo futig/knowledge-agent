@@ -207,12 +207,10 @@ def finish_answer(
     clarification: bool = False,
     conclusion: str = "Ответ по базе.",
 ):
-    points = [] if insufficient or clarification else ["Пункт один.", "Пункт второй."]
     return (
         "finish_answer",
         {
-            "conclusion": conclusion,
-            "points": points,
+            "answer": conclusion,
             "sources": [{"source_id": "note:" + path} for path in paths],
             "insufficient_evidence": insufficient,
             "clarification": clarification,

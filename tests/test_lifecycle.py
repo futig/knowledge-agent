@@ -119,6 +119,25 @@ def test_revise_pending_diff_updates_text_without_writing(env, native_proposal):
     assert (vault / "RAG.md").read_text() == revised
 
 
+def test_revision_can_remove_citation_block_on_request(env):
+    service, model, vault = env
+    pid = _new_note_proposal(service, model)
+    service.bind_preview(pid, 42, 42, 10)
+    original = service.store.proposal(pid, 42)["after_text"]
+    assert "Источники дополнения:" in original
+    revised = original.split("\n\nИсточники дополнения:")[0] + "\n"
+    revised = revised.replace("Текст заметки.", "Изменённый текст.")
+    assert "Источники дополнения:" not in revised
+    model.revision = revised
+    result = service.revise(pid, 42, "Убери блок «Источники дополнения»")
+    item = service.store.proposal(pid, 42)
+    assert "Источники дополнения:" not in item["after_text"]
+    assert "Изменённый текст." in item["after_text"]
+    assert result["proposal"]["after_text"] == item["after_text"]
+    assert json.loads(item["citations"])[0]["source_id"] == "note:RAG.md"
+    assert not (vault / "New.md").exists()
+
+
 def test_failed_revision_restores_old_diff_binding(env, native_proposal):
     service, model, vault = env
     pid = native_proposal["id"]

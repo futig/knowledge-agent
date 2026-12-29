@@ -143,9 +143,8 @@ def test_09_conflicting_material_is_not_silently_written(env):
         (
             "finish_answer",
             {
-                "conclusion": "Противоречие: материал отрицает поиск, "
+                "answer": "Противоречие: материал отрицает поиск, "
                 "а заметка описывает его использование. Уточните источник.",
-                "points": [],
                 "sources": [
                     {"source_id": "material:contradiction"},
                     {"source_id": "note:RAG.md"},

@@ -33,6 +33,65 @@ def test_auth_requires_exact_owner_and_private_chat():
     assert not authorized(update(chat_type="group"), 42)
 
 
+def test_rich_markdown_is_sent_via_send_rich_message(env):
+    service, _, _ = env
+    bot = SimpleNamespace(do_api_request=AsyncMock())
+    message = SimpleNamespace(
+        chat_id=42,
+        message_id=7,
+        get_bot=lambda: bot,
+        reply_text=AsyncMock(),
+    )
+    consumed = asyncio.run(TelegramUI(service)._send_answer(message, "## Итог\n\n**RAG** — поиск."))
+    assert consumed is False
+    call = bot.do_api_request.await_args
+    assert call.args[0] == "sendRichMessage"
+    payload = call.kwargs["api_kwargs"]
+    assert payload["chat_id"] == 42
+    assert payload["rich_message"] == {"markdown": "## Итог\n\n**RAG** — поиск."}
+    assert payload["reply_parameters"].message_id == 7
+    message.reply_text.assert_not_awaited()
+
+
+def test_rich_markdown_reuses_status_message(env):
+    service, _, _ = env
+    bot = SimpleNamespace(do_api_request=AsyncMock(), edit_message_text=AsyncMock())
+    status_message = SimpleNamespace(
+        chat_id=42, message_id=8, get_bot=lambda: bot, edit_text=AsyncMock()
+    )
+    message = SimpleNamespace(
+        chat_id=42,
+        message_id=7,
+        get_bot=lambda: bot,
+        reply_text=AsyncMock(),
+    )
+    consumed = asyncio.run(
+        TelegramUI(service)._send_answer(
+            message, "## Ответ\n\n- **пункт**", status_message=status_message
+        )
+    )
+    assert consumed is True
+    call = bot.edit_message_text.await_args
+    assert call.args[0] is None
+    assert call.kwargs["chat_id"] == 42 and call.kwargs["message_id"] == 8
+    assert call.kwargs["api_kwargs"]["rich_message"] == {"markdown": "## Ответ\n\n- **пункт**"}
+    message.reply_text.assert_not_awaited()
+
+
+def test_rich_markdown_falls_back_to_plain_text(env):
+    service, _, _ = env
+    bot = SimpleNamespace(do_api_request=AsyncMock(side_effect=RuntimeError("unsupported")))
+    message = SimpleNamespace(
+        chat_id=42,
+        message_id=7,
+        get_bot=lambda: bot,
+        reply_text=AsyncMock(),
+    )
+    asyncio.run(TelegramUI(service)._send_answer(message, "**жирный**"))
+    bot.do_api_request.assert_awaited_once()
+    message.reply_text.assert_awaited_once_with("**жирный**", do_quote=False)
+
+
 def test_unauthorized_upload_never_downloaded(env):
     service, _, _ = env
     document = SimpleNamespace(get_file=AsyncMock())

@@ -1,10 +1,18 @@
 import asyncio
+import inspect
 import logging
 import time
 from contextlib import suppress
 from pathlib import PurePosixPath
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputFile,
+    Message,
+    ReplyParameters,
+    Update,
+)
 from telegram.constants import ChatAction, ChatType
 from telegram.ext import (
     Application,
@@ -59,6 +67,7 @@ INGEST_TASK = (
     "есть ли противоречия. Предложи конкретные дополнения или новую заметку."
 )
 PROGRESS_REFRESH_SECONDS = 10
+RICH_CHUNK_CHARS = 30000  # Bot API 10.1 rich message limit is 32768 characters
 
 
 def authorized(update: Update, owner: int) -> bool:
@@ -73,6 +82,71 @@ def authorized(update: Update, owner: int) -> bool:
 def _text_chunks(body: str) -> list[str]:
     # Telegram counts UTF-16 units. 1800 Python codepoints <= 3600 UTF-16 units.
     return [body[start : start + 1800] for start in range(0, len(body), 1800)]
+
+
+def _rich_chunks(body: str) -> list[str]:
+    if not body:
+        return []
+    chunks = []
+    start = 0
+    while start < len(body):
+        end = min(len(body), start + RICH_CHUNK_CHARS)
+        if end < len(body):
+            newline = body.rfind("\n", start, end)
+            if newline > start:
+                end = newline + 1
+        chunks.append(body[start:end])
+        start = end
+    return chunks
+
+
+def _bot_for(message):
+    get_bot = getattr(message, "get_bot", None)
+    if callable(get_bot):
+        bot = get_bot()
+        if inspect.isawaitable(bot):
+            with suppress(Exception):
+                bot.close()
+            return None
+        return bot
+    return getattr(message, "bot", None)
+
+
+async def _send_rich(message, body: str) -> bool:
+    """Call Bot API 10.1 sendRichMessage (not yet wrapped by PTB 22.x)."""
+    bot = _bot_for(message)
+    if bot is None:
+        return False
+    payload = {
+        "chat_id": message.chat_id,
+        "rich_message": {"markdown": body},
+        "reply_parameters": ReplyParameters(
+            message_id=message.message_id, allow_sending_without_reply=True
+        ),
+    }
+    try:
+        await bot.do_api_request("sendRichMessage", api_kwargs=payload, return_type=Message)
+    except Exception:
+        return False
+    return True
+
+
+async def _edit_rich(message, body: str) -> bool:
+    """Edit an existing message into Rich Markdown via editMessageText."""
+    bot = _bot_for(message)
+    if bot is None:
+        return False
+    try:
+        await bot.edit_message_text(
+            None,
+            chat_id=message.chat_id,
+            message_id=message.message_id,
+            reply_markup=InlineKeyboardMarkup([]),
+            api_kwargs={"rich_message": {"markdown": body}},
+        )
+    except Exception:
+        return False
+    return True
 
 
 async def send_text(message, body: str):
@@ -112,7 +186,12 @@ class TelegramUI:
 
     @classmethod
     def _with_elapsed(cls, text: str, started: float) -> str:
-        return f"{text} · {cls._format_elapsed(time.monotonic() - started)}"
+        clock = cls._format_elapsed(time.monotonic() - started)
+        lines = text.splitlines()
+        if len(lines) >= 2:
+            lines[1] = f"{lines[1]} · {clock}"
+            return "\n".join(lines)
+        return f"{text} · {clock}"
 
     async def _cancel_text(self) -> str:
         running = await asyncio.to_thread(self.service.cancel, self.owner)
@@ -305,9 +384,18 @@ class TelegramUI:
                 item["id"], self.owner, shown.chat_id, shown.message_id
             )
 
+    async def _send_rich_or_plain(self, message, body: str) -> None:
+        if not await _send_rich(message, body):
+            await send_text(message, body)
+
     async def _send_answer(self, message, body: str, status_message=None) -> bool:
-        chunks = _text_chunks(body)
-        if status_message is not None and chunks:
+        rich_chunks = _rich_chunks(body)
+        if status_message is not None and rich_chunks:
+            if await _edit_rich(status_message, rich_chunks[0]):
+                for chunk in rich_chunks[1:]:
+                    await self._send_rich_or_plain(message, chunk)
+                return True
+            chunks = _text_chunks(body)
             try:
                 await status_message.edit_text(chunks[0], reply_markup=InlineKeyboardMarkup([]))
             except Exception:
@@ -316,8 +404,16 @@ class TelegramUI:
                 for chunk in chunks[1:]:
                     await message.reply_text(chunk, do_quote=False)
                 return True
-        for chunk in chunks:
-            await message.reply_text(chunk, do_quote=False)
+        if rich_chunks:
+            for index, chunk in enumerate(rich_chunks):
+                if await _send_rich(message, chunk):
+                    continue
+                if index == 0:
+                    await send_text(message, body)
+                else:
+                    for rest in rich_chunks[index:]:
+                        await send_text(message, rest)
+                return False
         return False
 
     async def show_result(

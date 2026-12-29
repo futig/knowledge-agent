@@ -120,10 +120,8 @@ def finish(
     insufficient=False,
     clarification=False,
 ):
-    points = [] if (insufficient or clarification) else ["Пункт один.", "Пункт два."]
     return "finish_answer", {
-        "conclusion": answer,
-        "points": points,
+        "answer": answer,
         "sources": [{"source_id": "note:" + p} for p in paths],
         "insufficient_evidence": insufficient,
         "clarification": clarification,

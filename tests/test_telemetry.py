@@ -97,8 +97,7 @@ def test_real_sdk_v5_exports_manual_spans_without_network(env):
         (
             "finish_answer",
             {
-                "conclusion": "Ответ по базе.",
-                "points": ["Пункт один.", "Пункт два."],
+                "answer": "Ответ по базе.",
                 "sources": [{"source_id": "note:RAG.md"}],
                 "insufficient_evidence": False,
                 "clarification": False,

@@ -62,14 +62,13 @@ def test_prompt_redirects_catalog_and_file_views_to_commands():
 def test_finish_answer_schema_is_structured_and_file_level():
     schema = build_tools()["finish_answer"].get_input_schema().model_json_schema()
     assert set(schema["properties"]) == {
-        "conclusion",
-        "points",
+        "answer",
         "sources",
         "insufficient_evidence",
         "clarification",
     }
     assert "citations" not in schema["properties"]
-    assert schema["properties"]["points"]["maxItems"] == 7
+    assert schema["properties"]["answer"]["maxLength"] == 8000
     assert schema["properties"]["sources"]["items"]["$ref"].endswith("SourceRef")
 
 
@@ -107,15 +106,16 @@ def test_finish_answer_accepts_one_file_level_source(env):
     tool = build_tools(service.agent, state)["finish_answer"]
     result = tool.invoke(
         {
-            "conclusion": "Вывод.",
-            "points": ["Пункт один.", "Пункт два."],
+            "answer": "## Вывод\n\nКраткий ответ.",
             "sources": [{"source_id": "note:RAG.md"}, {"source_id": "note:RAG.md"}],
             "insufficient_evidence": False,
             "clarification": False,
         }
     )
     assert result["status"] == "finished"
-    assert state["answer"].count("- note:RAG.md") == 1
+    assert "### Источники" in state["answer"]
+    assert state["answer"].count("note:RAG.md") == 1
+    assert state["answer"].count("1. `note:RAG.md`") == 1
     assert ":L" not in state["answer"]
 
 
@@ -126,8 +126,7 @@ def test_finish_answer_rejects_unread_source(env):
     with pytest.raises(AgentError, match="непрочитанные"):
         tool.invoke(
             {
-                "conclusion": "Вывод.",
-                "points": ["Пункт один.", "Пункт два."],
+                "answer": "## Вывод\n\nКраткий ответ.",
                 "sources": [{"source_id": "note:RAG.md"}],
                 "insufficient_evidence": False,
                 "clarification": False,

@@ -19,13 +19,11 @@ class TaskControl:
         self,
         *,
         timeout_seconds: float | None = None,
-        max_tokens: int | None = None,
         on_progress: Callable[[dict], None] | None = None,
     ):
         self.deadline = (
             time.monotonic() + timeout_seconds if timeout_seconds and timeout_seconds > 0 else None
         )
-        self.max_tokens = max_tokens
         self.on_progress = on_progress
         self._cancel = threading.Event()
         self._lock = threading.Lock()
@@ -52,13 +50,6 @@ class TaskControl:
             raise TaskAborted(reason)
         if self.deadline is not None and time.monotonic() >= self.deadline:
             raise TaskAborted("timeout")
-
-    def check_usage(self, usage: dict | None) -> None:
-        if not usage or not self.max_tokens:
-            return
-        total = int(usage.get("input_tokens", 0) or 0) + int(usage.get("output_tokens", 0) or 0)
-        if total > self.max_tokens:
-            raise TaskAborted("token_budget")
 
     def progress(self, message: str, **fields: Any) -> None:
         if self.on_progress is None:
@@ -90,12 +81,6 @@ def check_control() -> None:
     control = _CURRENT.get()
     if control is not None:
         control.check()
-
-
-def check_usage(usage: dict | None) -> None:
-    control = _CURRENT.get()
-    if control is not None:
-        control.check_usage(usage)
 
 
 def report_progress(message: str, **fields: Any) -> None:

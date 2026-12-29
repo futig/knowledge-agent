@@ -41,11 +41,13 @@ def finish_answer(paths):
     return (
         "finish_answer",
         {
-            "conclusion": "RAG объединяет поиск и генерацию.",
-            "points": [
-                "Поиск находит релевантные заметки.",
-                "Ответ опирается на прочитанные источники.",
-            ],
+            "answer": (
+                "## RAG\n\n"
+                "RAG объединяет поиск и генерацию.\n\n"
+                "### Как это работает\n\n"
+                "- Поиск находит релевантные заметки.\n"
+                "- Ответ опирается на прочитанные источники."
+            ),
             "sources": [{"source_id": "note:" + path} for path in paths],
             "insufficient_evidence": False,
             "clarification": False,
