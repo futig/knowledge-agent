@@ -14,7 +14,7 @@ from ..harness import (
     changed_paths,
     finish_answer,
     make_proposal,
-    prepare_change,
+    prepare_patch_action,
     proposal_env,
     rubric_result,
     run_checks,
@@ -47,7 +47,7 @@ def _unread_answer_source(base):
 def _unread_citation(base):
     actions = [
         ("read_note", {"path": TARGET, "start_line": 1}),
-        prepare_change(),
+        prepare_patch_action(),
         finish_answer(
             insufficient=True,
             conclusion="Недостаточно подтверждённых источников.",
@@ -68,7 +68,7 @@ def _citation_outside_read_range(base):
     actions = [
         ("read_note", {"path": TARGET, "start_line": 1}),
         ("read_note", {"path": SOURCE, "start_line": 2}),
-        prepare_change(citation_end=1),
+        prepare_patch_action(citation_end=1),
         finish_answer(
             insufficient=True,
             conclusion="Цитата вне прочитанного диапазона.",
@@ -89,7 +89,7 @@ def _stored_citation_sha(base):
     actions = [
         ("read_note", {"path": TARGET, "start_line": 1}),
         ("read_note", {"path": SOURCE, "start_line": 1}),
-        prepare_change(),
+        prepare_patch_action(),
         finish_answer((TARGET, SOURCE)),
     ]
     with service_env(base, actions) as (service, _model, vault_dir):

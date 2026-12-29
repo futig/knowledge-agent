@@ -14,7 +14,7 @@ def test_catalog_comes_from_decorated_functions_and_has_no_write_authority():
         "search_notes",
         "read_note",
         "read_material",
-        "prepare_change",
+        "prepare_create",
         "prepare_patch",
         "propose_preference",
         "propose_forget_preference",
@@ -27,13 +27,19 @@ def test_catalog_comes_from_decorated_functions_and_has_no_write_authority():
 
 def test_docstrings_and_literal_enum_reach_the_schema():
     catalog = build_tools()
-    change = catalog["prepare_change"]
+    change = catalog["prepare_create"]
     schema = change.get_input_schema().model_json_schema()
-    assert change.description == "Предложить новую заметку или дополнение раздела без записи файла."
-    assert schema["properties"]["operation"]["enum"] == ["create", "append_section"]
-    assert schema["properties"]["operation"]["description"].startswith("create")
+    assert change.description == "Предложить новую заметку без записи файла."
+    assert set(schema["properties"]) == {"path", "content", "rationale", "citations"}
     assert schema["properties"]["content"]["description"] == "Новый Markdown-текст."
     assert schema["additionalProperties"] is False
+    patch = catalog["prepare_patch"]
+    patch_schema = patch.get_input_schema().model_json_schema()
+    assert patch.description == (
+        "Предложить точные правки строк существующей заметки без записи файла."
+    )
+    assert set(patch_schema["properties"]) == {"path", "edits", "rationale", "citations"}
+    assert patch_schema["additionalProperties"] is False
     assert (
         catalog["search_notes"]
         .get_input_schema()
@@ -119,6 +125,27 @@ def test_finish_answer_accepts_one_file_level_source(env):
     assert ":L" not in state["answer"]
 
 
+def test_finish_answer_rejects_truncated_markdown(env):
+    service, _, vault = env
+    raw = (vault / "RAG.md").read_bytes()
+    state = {
+        "evidence": [
+            {"source_id": "note:RAG.md", "start_line": 1, "end_line": 3, "sha256": digest(raw)}
+        ],
+        "owner": 42,
+    }
+    tool = build_tools(service.agent, state)["finish_answer"]
+    with pytest.raises(AgentError, match="незакрытую разметку.*inline-код"):
+        tool.invoke(
+            {
+                "answer": "## Слайсы\n\nТекст.\n\nЕсли `len",
+                "sources": [{"source_id": "note:RAG.md"}],
+                "insufficient_evidence": False,
+                "clarification": False,
+            }
+        )
+
+
 def test_finish_answer_rejects_unread_source(env):
     service, _, _ = env
     state = {"evidence": [], "owner": 42}
@@ -177,4 +204,39 @@ def test_tool_replay_reuses_staged_proposal_id(env):
     retried = build_tools(service.agent, state(), "same-call")["prepare_patch"].invoke(args)
     assert first["proposal_id"] == retried["proposal_id"]
     assert service.store.db.execute("SELECT count(*) FROM proposals").fetchone()[0] == 1
+    assert (vault / "RAG.md").read_bytes() == raw
+
+
+def test_prepare_patch_inserts_section_via_line_edit(env):
+    service, _, vault = env
+    raw = (vault / "RAG.md").read_bytes()
+    total = len(raw.decode("utf-8").splitlines())
+    state = {
+        "owner": 42,
+        "request_id": "b" * 32,
+        "replan_count": 0,
+        "proposals": [],
+        "evidence": [
+            {"source_id": "note:RAG.md", "start_line": 1, "end_line": total, "sha256": digest(raw)}
+        ],
+    }
+    tool = build_tools(service.agent, state, "insert-call")["prepare_patch"]
+    result = tool.invoke(
+        {
+            "path": "RAG.md",
+            "edits": [
+                {
+                    "start_line": total + 1,
+                    "end_line": total,
+                    "expected_text": "",
+                    "replacement": "\n## Новый раздел\n\nТекст дополнения.\n",
+                }
+            ],
+            "rationale": "Дополнение раздела.",
+            "citations": [{"source_id": "note:RAG.md", "start_line": 1, "end_line": 3}],
+        }
+    )
+    assert result["status"] == "draft"
+    item = service.store.proposal(result["proposal_id"], 42)
+    assert "## Новый раздел" in item["after_text"]
     assert (vault / "RAG.md").read_bytes() == raw

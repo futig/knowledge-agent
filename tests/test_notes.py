@@ -158,8 +158,6 @@ def test_proposals_reject_invalid_frontmatter_fences_and_link_targets(env):
     ]
     bad_args = {
         "path": "Bad.md",
-        "operation": "create",
-        "heading": "",
         "content": "---\ntags: [a\n---\n# Bad\n",
         "rationale": "Проверка",
         "citations": [{"source_id": "note:RAG.md", "start_line": 1, "end_line": 1}],

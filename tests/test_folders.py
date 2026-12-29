@@ -15,11 +15,9 @@ def test_nested_create_waits_for_confirmation_and_creates_folders(env):
     model.actions = [
         ("read_note", {"path": "RAG.md", "start_line": 1}),
         (
-            "prepare_change",
+            "prepare_create",
             {
                 "path": "New/Topic/Note.md",
-                "operation": "create",
-                "heading": "",
                 "content": "# Note\n\nНовый материал.\n",
                 "rationale": "Новая заметка.",
                 "citations": [{"source_id": "note:RAG.md", "start_line": 1, "end_line": 3}],
@@ -42,11 +40,9 @@ def test_rejected_nested_create_creates_no_folders(env):
     model.actions = [
         ("read_note", {"path": "RAG.md", "start_line": 1}),
         (
-            "prepare_change",
+            "prepare_create",
             {
                 "path": "Rejected/Topic/Note.md",
-                "operation": "create",
-                "heading": "",
                 "content": "# Note\n\nНовый материал.\n",
                 "rationale": "Новая заметка.",
                 "citations": [{"source_id": "note:RAG.md", "start_line": 1, "end_line": 3}],
@@ -93,11 +89,9 @@ def test_nested_create_rollback_removes_file(env):
     model.actions = [
         ("read_note", {"path": "RAG.md", "start_line": 1}),
         (
-            "prepare_change",
+            "prepare_create",
             {
                 "path": "Roll/Topic/Note.md",
-                "operation": "create",
-                "heading": "",
                 "content": "# Note\n\nНовый материал.\n",
                 "rationale": "Новая заметка.",
                 "citations": [{"source_id": "note:RAG.md", "start_line": 1, "end_line": 3}],
@@ -121,11 +115,9 @@ def test_nested_create_works_through_telegram_callback(env):
     model.actions = [
         ("read_note", {"path": "RAG.md", "start_line": 1}),
         (
-            "prepare_change",
+            "prepare_create",
             {
                 "path": "Tg/Nested/Note.md",
-                "operation": "create",
-                "heading": "",
                 "content": "# Note\n\nТекст.\n",
                 "rationale": "Новая заметка.",
                 "citations": [{"source_id": "note:RAG.md", "start_line": 1, "end_line": 3}],

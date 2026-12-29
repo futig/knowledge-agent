@@ -352,10 +352,41 @@ def test_openai_adapter_passes_strict_function_schemas(env):
         assert result["tool_calls"][0]["function"]["name"] == "search_notes"
         kwargs = model.client.chat.completions.create.call_args.kwargs
         assert kwargs["tool_choice"] == "required" and not kwargs["parallel_tool_calls"]
+        assert kwargs["max_completion_tokens"] == 16000
         for tool in TOOLS:
             schema = tool["function"]["parameters"]
             assert schema["additionalProperties"] is False
             assert set(schema["required"]) == set(schema["properties"])
+    finally:
+        model.close()
+
+
+def test_openai_adapter_rejects_length_truncated_response(env):
+    service, _, _ = env
+    settings = service.settings.model_copy(update={"llm_api_key": "unused"})
+    from pydantic import SecretStr
+
+    settings.llm_api_key = SecretStr("test-not-a-secret")
+    model = APIModel(settings)
+    try:
+        completion = ChatCompletion.model_validate(
+            {
+                "id": "test-truncated",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "test",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "length",
+                        "message": {"role": "assistant", "content": "частичный ответ"},
+                    }
+                ],
+            }
+        )
+        model.client.chat.completions.create = Mock(return_value=completion)
+        with pytest.raises(AgentError, match="обрезан"):
+            model.complete([{"role": "user", "content": "Вопрос"}], TOOLS)
     finally:
         model.close()
 

@@ -4,7 +4,7 @@ import json
 import pytest
 
 from knowledge_agent.config import Settings
-from knowledge_agent.models import ProposalArgs
+from knowledge_agent.models import PatchArgs
 from knowledge_agent.service import Service
 from knowledge_agent.vault import digest
 
@@ -100,18 +100,23 @@ def env(tmp_path):
 def proposal(env):
     service, _, vault = env
     raw = (vault / "RAG.md").read_bytes()
-    args = ProposalArgs(
+    args = PatchArgs(
         path="RAG.md",
-        operation="append_section",
-        heading="Поиск",
-        content="Переранжирование улучшает порядок найденных фрагментов.",
+        edits=[
+            {
+                "start_line": 9,
+                "end_line": 8,
+                "expected_text": "",
+                "replacement": "Переранжирование улучшает порядок найденных фрагментов.\n\n",
+            }
+        ],
         rationale="Дополнение по материалу.",
         citations=[{"source_id": "note:RAG.md", "start_line": 1, "end_line": 3}],
     )
     evidence = [
         {"source_id": "note:RAG.md", "start_line": 1, "end_line": 11, "sha256": digest(raw)}
     ]
-    return service.proposals.create(args, 42, "test-request", evidence)
+    return service.proposals.patch(args, 42, "test-request", evidence)
 
 
 def finish(

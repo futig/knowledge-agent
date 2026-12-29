@@ -1,8 +1,9 @@
 """Decorated model-facing tools. Closures bind trusted services/state, not LLM arguments."""
 
+import re
 import time
 import uuid
-from typing import Annotated, Literal
+from typing import Annotated
 
 from langchain_core.tools import tool
 from langchain_core.utils.function_calling import convert_to_openai_tool
@@ -19,6 +20,26 @@ from .models import (
 )
 from .storage import MAX_PREFERENCE_CHARS, MAX_PREFERENCES
 from .vault import digest
+
+_FENCE_START = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+def _markdown_errors(text: str) -> list[str]:
+    fence = None
+    for line in text.splitlines():
+        match = _FENCE_START.match(line)
+        if match:
+            marker = match.group(1)
+            if fence is None:
+                fence = marker
+            elif marker[0] == fence[0] and len(marker) >= len(fence):
+                fence = None
+            continue
+        if fence is None and line.count("`") % 2:
+            return ["незакрытый inline-код (`)"]
+    if fence is not None:
+        return ["незакрытый блок кода"]
+    return []
 
 
 def _strict(input_schema) -> None:
@@ -113,28 +134,22 @@ def build_tools(agent=None, state=None, call_id: str = ""):
         }
 
     @tool(parse_docstring=True)
-    def prepare_change(
+    def prepare_create(
         path: Annotated[str, Field(min_length=1, max_length=240)],
-        operation: Literal["create", "append_section"],
-        heading: Annotated[str, Field(max_length=160)],
         content: Annotated[str, Field(min_length=1, max_length=12000)],
         rationale: Annotated[str, Field(min_length=1, max_length=1500)],
         citations: Annotated[list[Citation], Field(min_length=1, max_length=12)],
     ) -> dict:
-        """Предложить новую заметку или дополнение раздела без записи файла.
+        """Предложить новую заметку без записи файла.
 
         Args:
-            path: Относительный путь .md.
-            operation: create — новая заметка; append_section — дополнение раздела.
-            heading: Заголовок раздела для append_section.
+            path: Относительный путь .md новой заметки.
             content: Новый Markdown-текст.
             rationale: Краткое обоснование для пользователя.
             citations: Прочитанные источники, подтверждающие изменение.
         """
         args = ProposalArgs(
             path=path,
-            operation=operation,
-            heading=heading,
             content=content,
             rationale=rationale,
             citations=citations,
@@ -148,11 +163,12 @@ def build_tools(agent=None, state=None, call_id: str = ""):
         rationale: Annotated[str, Field(min_length=1, max_length=1500)],
         citations: Annotated[list[Citation], Field(min_length=1, max_length=12)],
     ) -> dict:
-        """Предложить точные правки строк без записи файла.
+        """Предложить точные правки строк существующей заметки без записи файла.
 
         Args:
-            path: Относительный путь .md.
-            edits: Непересекающиеся диапазоны одной исходной версии файла.
+            path: Относительный путь .md существующей заметки.
+            edits: Непересекающиеся диапазоны строк; вставка задаётся диапазоном
+                с expected_text="".
             rationale: Краткое обоснование для пользователя.
             citations: Прочитанные источники, подтверждающие изменение.
         """
@@ -340,6 +356,13 @@ def build_tools(agent=None, state=None, call_id: str = ""):
         text = answer.strip()
         if not text:
             raise AgentError("Пустой ответ.")
+        problems = _markdown_errors(text)
+        if problems:
+            raise AgentError(
+                "Ответ обрезан или содержит незакрытую разметку: "
+                + "; ".join(problems)
+                + ". Проверьте полноту ответа и отправьте его заново."
+            )
         if unique:
             refs = "\n".join(
                 f"{index}. `{source.source_id}`" for index, source in enumerate(unique, 1)
@@ -353,7 +376,7 @@ def build_tools(agent=None, state=None, call_id: str = ""):
         search_notes,
         read_note,
         read_material,
-        prepare_change,
+        prepare_create,
         prepare_patch,
         propose_preference,
         propose_forget_preference,

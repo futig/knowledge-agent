@@ -10,7 +10,7 @@
 Детерминированный набор не требует сети и API-ключей; live-набор требует настроенный `.env` и
 явного `--allow-paid`, потому что тратит API-кредиты.
 
-- Метрики и их определения: [docs/METRICS.md](../docs/METRICS.md)
+- Метрики и их определения: [docs/metrics.md](../docs/metrics.md)
 - Сводка тестов и результаты: [TESTING.md](../TESTING.md)
 - Взаимопроверка: [reviews/partner-review-of-our-agent.md](reviews/partner-review-of-our-agent.md)
 - Общий фикстурный корпус для обоих наборов: [`fixtures/vault/`](fixtures/vault/)

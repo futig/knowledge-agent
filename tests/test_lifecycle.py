@@ -171,11 +171,9 @@ def test_revise_new_note_draft_and_create_on_confirmation(env):
     model.actions = [
         ("read_note", {"path": "RAG.md", "start_line": 1}),
         (
-            "prepare_change",
+            "prepare_create",
             {
                 "path": "New.md",
-                "operation": "create",
-                "heading": "",
                 "content": "# New\n\n## На собеседовании\n\nВопрос.\n",
                 "rationale": "Новая заметка.",
                 "citations": [{"source_id": "note:RAG.md", "start_line": 1, "end_line": 3}],
@@ -201,11 +199,9 @@ def _new_note_proposal(service, model):
     model.actions = [
         ("read_note", {"path": "RAG.md", "start_line": 1}),
         (
-            "prepare_change",
+            "prepare_create",
             {
                 "path": "New.md",
-                "operation": "create",
-                "heading": "",
                 "content": "# New\n\nТекст заметки.\n",
                 "rationale": "Новая заметка.",
                 "citations": [{"source_id": "note:RAG.md", "start_line": 1, "end_line": 3}],

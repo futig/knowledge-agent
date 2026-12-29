@@ -141,6 +141,8 @@ Python-приложение для одного пользователя и од
 | `evals/` | Два набора оценки: `deterministic/` и `live/`, обзор в [evals/README.md](evals/README.md) |
 | `TESTING.md` | Команды запуска тестов и рубрик, результаты и версия |
 
-Архитектура и решения: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-Метрики: [docs/METRICS.md](docs/METRICS.md).
+Документация: [docs/README.md](docs/README.md) — индекс разделов.
+Архитектура: [docs/architecture.md](docs/architecture.md).
+Поиск BM25: [docs/search.md](docs/search.md).
+Метрики: [docs/metrics.md](docs/metrics.md).
 Тестирование и результаты: [TESTING.md](TESTING.md).

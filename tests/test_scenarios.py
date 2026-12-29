@@ -68,18 +68,16 @@ def test_05_no_information(env):
     assert "не найдено" in result["answer"] and not result["proposals"]
 
 
-def test_06_duplicate_block_is_rejected(env):
+def test_06_create_existing_note_is_rejected(env):
     service, _, vault = env
     raw = (vault / "RAG.md").read_bytes()
     args = ProposalArgs(
         path="RAG.md",
-        operation="append_section",
-        heading="Поиск",
-        content="BM25 — лексический поиск.",
+        content="# Новый заголовок",
         rationale="Повтор",
-        citations=[{"source_id": "note:RAG.md", "start_line": 7, "end_line": 7}],
+        citations=[{"source_id": "note:RAG.md", "start_line": 1, "end_line": 3}],
     )
-    with pytest.raises(AgentError, match="уже есть"):
+    with pytest.raises(Conflict, match="уже существует"):
         service.proposals.create(
             args,
             42,
@@ -94,8 +92,6 @@ def test_07_create_only_after_exact_approval(env):
     service.store.add_material(mid, 42, "lecture.txt", "Гибридный поиск объединяет два сигнала.")
     args = ProposalArgs(
         path="Hybrid.md",
-        operation="create",
-        heading="",
         content="# Гибридный поиск\n\nОбъединяет два сигнала.",
         rationale="Новая тема из лекции.",
         citations=[{"source_id": "material:lecture", "start_line": 1, "end_line": 1}],
@@ -121,7 +117,7 @@ def test_07_create_only_after_exact_approval(env):
         service.proposals.decide(item["id"], 42, 42, 10, True)
 
 
-def test_08_append_section_preserves_other_sections(env, proposal):
+def test_08_insertion_preserves_other_sections(env, proposal):
     service, _, vault = env
     original = (vault / "RAG.md").read_bytes()
     other = (vault / "Embeddings.md").read_bytes()

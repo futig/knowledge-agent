@@ -8,6 +8,9 @@ from .models import AgentError
 from .runtime import TaskAborted, current_control
 from .telemetry import Telemetry
 
+MAX_OUTPUT_TOKENS = 16000
+MAX_SUMMARY_TOKENS = 2000
+
 
 class Model(Protocol):
     def complete(self, messages: list[dict], tools: list[dict]) -> dict: ...
@@ -84,6 +87,7 @@ class APIModel:
             "output_tokens": 0,
             "usage_missing_calls": 0,
             "last_input_tokens": 0,
+            "last_finish_reason": None,
         }
 
     def _create(self, name: str, **kwargs):
@@ -100,6 +104,7 @@ class APIModel:
         ) as span:
             self.usage["api_calls"] += 1
             response = self.client.chat.completions.create(model=self.model, **kwargs)
+            self.usage["last_finish_reason"] = response.choices[0].finish_reason
             if control is not None:
                 control.check()
             usage = response.usage
@@ -113,6 +118,11 @@ class APIModel:
                     usage_details={"input": usage.prompt_tokens, "output": usage.completion_tokens}
                 )
             span.update(output=response.choices[0].message.model_dump(exclude_none=True))
+            if response.choices[0].finish_reason == "length":
+                raise AgentError(
+                    "Ответ модели обрезан по лимиту вывода. Попробуйте ещё раз "
+                    "или сократите запрос."
+                )
             return response
 
     def complete(self, messages: list[dict], tools: list[dict]) -> dict:
@@ -122,14 +132,14 @@ class APIModel:
             tools=tools,
             tool_choice="required",
             parallel_tool_calls=False,
-            max_completion_tokens=4000,
+            max_completion_tokens=MAX_OUTPUT_TOKENS,
         )
         return response.choices[0].message.model_dump(exclude_none=True)
 
     def summarize(self, summary: str, turns: list[dict]) -> str:
         response = self._create(
             "memory.summary",
-            max_completion_tokens=600,
+            max_completion_tokens=MAX_SUMMARY_TOKENS,
             messages=[
                 {
                     "role": "system",
@@ -160,7 +170,7 @@ class APIModel:
     ) -> dict:
         response = self._create(
             "agent.revise",
-            max_completion_tokens=8000,
+            max_completion_tokens=MAX_OUTPUT_TOKENS,
             messages=[
                 {"role": "system", "content": REVISE_PROMPT},
                 {

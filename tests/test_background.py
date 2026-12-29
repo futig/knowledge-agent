@@ -242,10 +242,12 @@ def test_telegram_keeps_progress_and_cancel_responsive_while_running(env):
         assert "выполняется задача" in busy_event.effective_message.reply_text.call_args.args[0]
 
         await ui.command(cancel_event, SimpleNamespace(args=[]))
+        notice = cancel_event.effective_message.reply_text.return_value
         assert "Отмена запрошена" in cancel_event.effective_message.reply_text.call_args.args[0]
 
         release.set()
         await ui.wait_background()
+        notice.delete.assert_awaited_once()
 
     asyncio.run(scenario())
     assert service.task_status(42) is None
@@ -342,18 +344,20 @@ def test_telegram_progress_button_cancels_running_task(env):
         assert buttons == ["cancel"]
 
         status_message = SimpleNamespace(reply_text=AsyncMock())
+        query = SimpleNamespace(
+            data="cancel",
+            answer=AsyncMock(),
+            message=status_message,
+        )
         callback_event = SimpleNamespace(
             effective_user=SimpleNamespace(id=42),
             effective_chat=SimpleNamespace(type="private"),
             effective_message=status_message,
-            callback_query=SimpleNamespace(
-                data="cancel",
-                answer=AsyncMock(),
-                message=status_message,
-            ),
+            callback_query=query,
         )
         await ui.callback(callback_event, SimpleNamespace())
-        assert "Отмена запрошена" in status_message.reply_text.call_args.args[0]
+        assert "Отмена запрошена" in query.answer.call_args.args[0]
+        status_message.reply_text.assert_not_awaited()
         release.set()
         await ui.wait_background()
 

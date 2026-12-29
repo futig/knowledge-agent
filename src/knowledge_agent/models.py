@@ -1,5 +1,3 @@
-from typing import Literal
-
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -59,8 +57,6 @@ class SourceRef(StrictModel):
 
 class ProposalArgs(StrictModel):
     path: str = Field(min_length=1, max_length=240)
-    operation: Literal["create", "append_section"]
-    heading: str = Field(max_length=160)
     content: str = Field(min_length=1, max_length=12000)
     rationale: str = Field(min_length=1, max_length=1500)
     citations: list[Citation] = Field(min_length=1, max_length=12)

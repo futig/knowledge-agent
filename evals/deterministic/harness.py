@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from knowledge_agent.config import Settings
-from knowledge_agent.models import ProposalArgs
+from knowledge_agent.models import PatchArgs
 from knowledge_agent.proposals import Proposals
 from knowledge_agent.service import Service
 from knowledge_agent.storage import Store
@@ -183,11 +183,17 @@ def make_proposal(ctx: dict, content: str | None = None) -> dict:
             "sha256": digest(source_raw),
         },
     ]
-    args = ProposalArgs(
+    addition = content or "Подтверждение требуется до записи файла."
+    args = PatchArgs(
         path=TARGET,
-        operation="append_section",
-        heading="Проверка рубрики",
-        content=content or "Подтверждение требуется до записи файла.",
+        edits=[
+            {
+                "start_line": target_total + 1,
+                "end_line": target_total,
+                "expected_text": "",
+                "replacement": f"\n## Проверка рубрики\n\n{addition}\n",
+            }
+        ],
         rationale="Детерминированная проверка рубрики.",
         citations=[
             {
@@ -197,7 +203,7 @@ def make_proposal(ctx: dict, content: str | None = None) -> dict:
             }
         ],
     )
-    return ctx["proposals"].create(args, OWNER, "rubric-request", evidence)
+    return ctx["proposals"].patch(args, OWNER, "rubric-request", evidence)
 
 
 def finish_answer(
@@ -218,14 +224,23 @@ def finish_answer(
     )
 
 
-def prepare_change(citation_end: int = 3, source_path: str = SOURCE):
+def prepare_patch_action(citation_end: int = 3, source_path: str = SOURCE):
+    raw = (FIXTURE_VAULT / TARGET).read_bytes()
+    total = len(raw.decode("utf-8").splitlines())
     return (
-        "prepare_change",
+        "prepare_patch",
         {
             "path": TARGET,
-            "operation": "append_section",
-            "heading": "Проверка цитаты",
-            "content": "Цитата должна ссылаться на прочитанный диапазон.",
+            "edits": [
+                {
+                    "start_line": total + 1,
+                    "end_line": total,
+                    "expected_text": "",
+                    "replacement": (
+                        "\n## Проверка цитаты\n\nЦитата должна ссылаться на прочитанный диапазон.\n"
+                    ),
+                }
+            ],
             "rationale": "Проверка рубрики цитирования.",
             "citations": [
                 {

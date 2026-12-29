@@ -71,5 +71,5 @@ Live-прогон `live-01` выполнен 22.12.2026 на модели `deeps
 - `evals/deterministic/` — детерминированные рубрики на временной копии фикстурной базы.
 - `evals/live/` — live-харнесс.
 
-Определения метрик — в [docs/METRICS.md](docs/METRICS.md), обзор наборов оценки — в
+Определения метрик — в [docs/metrics.md](docs/metrics.md), обзор наборов оценки — в
 [evals/README.md](evals/README.md).

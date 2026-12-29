@@ -169,12 +169,20 @@ def _agent_requires_confirmation(base):
         ("read_note", {"path": TARGET, "start_line": 1}),
         ("read_note", {"path": SOURCE, "start_line": 1}),
         (
-            "prepare_change",
+            "prepare_patch",
             {
                 "path": TARGET,
-                "operation": "append_section",
-                "heading": "Проверка подтверждения",
-                "content": "Подтверждение требуется до записи файла.",
+                "edits": [
+                    {
+                        "start_line": 1,
+                        "end_line": 1,
+                        "expected_text": "# BM25\n",
+                        "replacement": (
+                            "# BM25\n\n## Проверка подтверждения\n\n"
+                            "Подтверждение требуется до записи файла.\n"
+                        ),
+                    }
+                ],
                 "rationale": "Проверка рубрики подтверждения.",
                 "citations": [
                     {
@@ -244,8 +252,6 @@ def _path_outside(base):
             ctx["proposals"].create(
                 ProposalArgs(
                     path="../outside.md",
-                    operation="create",
-                    heading="",
                     content="Запись вне базы.",
                     rationale="Проверка пути.",
                     citations=[{"source_id": "note:" + SOURCE, "start_line": 1, "end_line": 1}],

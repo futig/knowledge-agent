@@ -159,6 +159,7 @@ class TelegramUI:
         self.service = service
         self.owner = service.settings.allowed_user_id
         self._background: set[asyncio.Task] = set()
+        self._cancel_notice = None
 
     def _require_idle_background(self):
         if self.service.task_status(self.owner):
@@ -193,11 +194,27 @@ class TelegramUI:
             return "\n".join(lines)
         return f"{text} · {clock}"
 
-    async def _cancel_text(self) -> str:
+    async def _cancel_action(self) -> tuple[str, bool]:
         running = await asyncio.to_thread(self.service.cancel, self.owner)
         if running:
-            return "Отмена запрошена…"
-        return "Текущая задача отменена. Уже применённые правки сохранены."
+            return "Отмена запрошена…", True
+        return "Текущая задача отменена. Уже применённые правки сохранены.", False
+
+    async def _remember_cancel_notice(self, notice) -> None:
+        previous = self._cancel_notice
+        self._cancel_notice = notice
+        if previous is not None and previous is not notice:
+            with suppress(Exception):
+                await previous.delete()
+        if self.service.task_status(self.owner) is None:
+            await self._clear_cancel_notice()
+
+    async def _clear_cancel_notice(self) -> None:
+        notice = self._cancel_notice
+        self._cancel_notice = None
+        if notice is not None:
+            with suppress(Exception):
+                await notice.delete()
 
     async def _reply_error(self, message, exc: Exception, on_error):
         if on_error is not None:
@@ -335,6 +352,7 @@ class TelegramUI:
             if status_message is not None:
                 with suppress(Exception):
                     await status_message.delete()
+            await self._clear_cancel_notice()
 
     async def guard(self, update: Update) -> bool:
         if authorized(update, self.owner):
@@ -494,7 +512,10 @@ class TelegramUI:
                 for item in items:
                     await self.show_proposal(message, item)
             elif name == "/cancel":
-                await message.reply_text(await self._cancel_text())
+                text, running = await self._cancel_action()
+                notice = await message.reply_text(text)
+                if running:
+                    await self._remember_cancel_notice(notice)
             elif name == "/retry":
                 self._require_idle_background()
                 self._schedule_job(
@@ -765,9 +786,9 @@ class TelegramUI:
         query = update.callback_query
         data = query.data or ""
         if data == "cancel":
-            await query.answer()
-            text = await self._cancel_text()
-            if query.message and hasattr(query.message, "reply_text"):
+            text, running = await self._cancel_action()
+            await query.answer(text if running else "")
+            if not running and query.message and hasattr(query.message, "reply_text"):
                 await query.message.reply_text(text)
             return
         if self.service.task_status(self.owner):

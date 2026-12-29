@@ -91,11 +91,9 @@ def test_live_collect_approves_proposed_create_in_isolated_copy():
             ("read_note", {"path": "search/bm25.md", "start_line": 1}),
             ("read_note", {"path": "search/embeddings.md", "start_line": 1}),
             (
-                "prepare_change",
+                "prepare_create",
                 {
                     "path": "rag/hybrid.md",
-                    "operation": "create",
-                    "heading": "",
                     "content": "# Гибридный поиск\n\nОбъединяет BM25 и эмбеддинги.\n",
                     "rationale": "Краткая заметка по прочитанным источникам.",
                     "citations": [

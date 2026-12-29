@@ -6,7 +6,6 @@ import pytest
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 
 from knowledge_agent.models import AgentError, Conflict, ProposalArgs
-from knowledge_agent.proposals import append_section
 from knowledge_agent.storage import Store
 from knowledge_agent.vault import digest
 
@@ -181,24 +180,11 @@ def test_persistence_and_json_only_checkpoints(env, proposal):
         )
 
 
-def test_fenced_headings_and_crlf_are_preserved():
-    original = "# Test\r\n\r\n## Topic\r\n\r\n```md\r\n## Fake\r\n```\r\n\r\n## Next\r\nKeep\r\n"
-    after = append_section(original, "Topic", "New text")
-    assert "```md\r\n## Fake\r\n```" in after
-    assert after.index("New text") < after.index("## Next")
-    assert after.endswith("## Next\r\nKeep\r\n")
-    assert "\n" not in after.replace("\r\n", "")
-
-
-def test_nul_bytes_rejected_in_append_and_new_note(env):
+def test_nul_bytes_rejected_in_new_note(env):
     service, _, vault = env
-    with pytest.raises(AgentError, match="Нулевые"):
-        append_section("# A\n", "Topic", "bad\x00content")
     raw = (vault / "RAG.md").read_bytes()
     args = ProposalArgs(
         path="Nul.md",
-        operation="create",
-        heading="",
         content="bad\x00content",
         rationale="Нулевой байт",
         citations=[{"source_id": "note:RAG.md", "start_line": 1, "end_line": 3}],

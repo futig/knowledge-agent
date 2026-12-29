@@ -1,6 +1,5 @@
 import difflib
 import json
-import re
 import time
 import uuid
 
@@ -22,45 +21,6 @@ def _reject_nul(*values: str) -> None:
         raise AgentError("Нулевые байты в Markdown запрещены.")
 
 
-def append_section(before: str, heading: str, content: str) -> str:
-    _reject_nul(heading, content)
-    if not heading.strip() or any(c in heading for c in "\r\n#"):
-        raise AgentError("Заголовок раздела должен быть одной строкой без #.")
-    if content.strip().casefold() in before.casefold():
-        raise AgentError("Такое дополнение уже есть в заметке.")
-    newline = "\r\n" if "\r\n" in before else "\n"
-
-    def separator(text):
-        if not text or text.endswith(newline * 2):
-            return ""
-        return newline if text.endswith(newline) else newline * 2
-
-    content = content.replace("\r\n", "\n").replace("\n", newline).strip()
-    lines = before.splitlines(keepends=True)
-    headings, fence = [], None
-    for i, line in enumerate(lines):
-        stripped = line.lstrip()
-        marker = re.match(r"^(`{3,}|~{3,})", stripped)
-        if marker:
-            value = marker.group(1)
-            if fence is None:
-                fence = value
-            elif value[0] == fence[0] and len(value) >= len(fence):
-                fence = None
-            continue
-        if fence is None and (match := re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", line)):
-            headings.append((i, len(match.group(1)), match.group(2).strip()))
-    matches = [i for i, level, title in headings if level == 2 and title == heading.strip()]
-    if len(matches) > 1:
-        raise AgentError("В заметке несколько разделов с таким заголовком; уточните название.")
-    if matches:
-        start = matches[0]
-        end = next((i for i, level, _ in headings if i > start and level <= 2), len(lines))
-        prefix, suffix = "".join(lines[:end]), "".join(lines[end:])
-        return prefix + separator(prefix) + content + (newline * 2 if suffix else newline) + suffix
-    return before + separator(before) + f"## {heading.strip()}" + (newline * 2 + content + newline)
-
-
 def replace_lines(before: str, edits: list[LineEdit]) -> str:
     """All ranges refer to the SAME source. 1-based inclusive, end=start-1 inserts.
 
@@ -74,7 +34,11 @@ def replace_lines(before: str, edits: list[LineEdit]) -> str:
     for edit in edits:
         start, end = edit.start_line, edit.end_line
         if not (1 <= start <= len(lines) + 1 and start - 1 <= end <= len(lines)):
-            raise AgentError("Диапазон строк вне файла. Вставка: end_line=start_line-1.")
+            raise AgentError(
+                "Диапазон строк вне файла. Для замены: 1 <= start_line <= end_line <= "
+                "total_lines; для вставки: start_line от 1 до total_lines+1, "
+                "end_line=start_line-1."
+            )
         left, right = offsets[start - 1], offsets[end]
         if before[left:right] != edit.expected_text:
             raise Conflict("Исходный текст диапазона не совпал. Перечитайте заметку.")
@@ -154,19 +118,9 @@ class Proposals:
         validate_path(args.path)
         raw = self.vault.read(args.path)
         before = raw.decode("utf-8") if raw is not None else None
-        if args.operation == "create":
-            if before is not None:
-                raise Conflict("Заметка уже существует; прочитайте её и предложите дополнение.")
-            after = args.content.strip() + "\n"
-        else:
-            if before is None:
-                raise AgentError("Заметка не найдена.")
-            if not any(
-                e["source_id"] == "note:" + args.path and e["sha256"] == digest(raw)
-                for e in evidence
-            ):
-                raise Conflict("Сначала прочитайте текущую версию заметки через read_note.")
-            after = append_section(before, args.heading, args.content)
+        if before is not None:
+            raise Conflict("Заметка уже существует; прочитайте её и предложите изменение.")
+        after = args.content.strip() + "\n"
         refs = []
         for c in args.citations:
             ref = next(
@@ -186,11 +140,7 @@ class Proposals:
             for c in refs
         )
         # Provenance is part of the exact, user-approved diff.
-        addition = "\n\nИсточники дополнения:\n" + citation_text + "\n"
-        if args.operation == "create":
-            after += addition
-        else:
-            after = append_section(before, args.heading, args.content + addition)
+        after += "\n\nИсточники дополнения:\n" + citation_text + "\n"
         self._validate_markdown(after, args.path)
         if len(after.encode()) > self.vault.max_bytes:
             raise AgentError("Результат превышает лимит размера заметки.")
@@ -215,7 +165,7 @@ class Proposals:
                 pass
         raw = self.vault.read(args.path)
         if raw is None:
-            raise AgentError("Для создания заметки используйте prepare_change с operation=create.")
+            raise AgentError("Для создания заметки используйте prepare_create.")
         if not any(
             e["source_id"] == "note:" + args.path and e["sha256"] == digest(raw) for e in evidence
         ):

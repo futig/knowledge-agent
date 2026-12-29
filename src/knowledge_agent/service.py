@@ -396,6 +396,10 @@ class Service:
                 self.telemetry.event(rid, "request_aborted", error_type=aborted_reason)
                 log_event(LOG, "request_aborted", request_id=rid, reason=aborted_reason)
                 self._finalize_aborted(owner, rid, aborted_reason)
+            except AgentError as exc:
+                self.telemetry.event(rid, "request_error", error_type=type(exc).__name__)
+                log_event(LOG, "request_error", request_id=rid, error_type=type(exc).__name__)
+                raise
             except Exception as exc:
                 self.telemetry.event(rid, "request_error", error_type=type(exc).__name__)
                 log_event(LOG, "request_error", request_id=rid, error_type=type(exc).__name__)
@@ -447,6 +451,7 @@ class Service:
                 tool_errors=metrics["tool_errors"],
                 token_input=usage.get("input_tokens"),
                 token_output=usage.get("output_tokens"),
+                finish_reason=usage.get("last_finish_reason"),
                 waiting=result["waiting"],
                 completed=result["completed"],
                 aborted=aborted_reason,
